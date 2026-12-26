@@ -9,8 +9,18 @@
 //! `examples` are ignored. Any other keyword answers [`Outcome::CannotProve`], naming it: the
 //! checker never calls compatible what it cannot compare.
 //!
-//! A writer is taken to write only the properties it declares (the libraries never write others),
-//! unless its `additionalProperties` is a schema (a map), whose values are then compared too.
+//! The properties an object writer may write beyond the ones it declares (its rest):
+//!
+//! - none, when its `additionalProperties` is `false`;
+//! - the `additionalProperties` schema, when it is `true` or a schema (a map);
+//! - none, when it says nothing about `additionalProperties` and declares at least one property:
+//!   that is the libraries' shape for a struct or a class (`{"type":"object","properties":…,
+//!   "required":…}`), and the libraries write only the declared fields;
+//! - any property with any value otherwise: `true`, `{}` (the libraries' `JsonNode`, `Any`,
+//!   `serde_json::Value`, `interface{}`), `{"type":"object"}` without properties.
+//!
+//! A property the writer requires without declaring it is written with the rest's schema, or with
+//! any value when the rest is closed.
 
 use std::fmt;
 use std::str::FromStr;
@@ -213,10 +223,6 @@ impl Acc {
     fn refuse(&mut self, path: &str, why: impl fmt::Display) {
         self.incompatible.push(format!("{}: {why}", show(path)));
     }
-
-    fn unproven(&mut self, path: &str, why: impl fmt::Display) {
-        self.unproven.push(format!("{}: {why}", show(path)));
-    }
 }
 
 fn dedup(reasons: Vec<String>) -> Vec<String> {
@@ -235,6 +241,8 @@ fn show(path: &str) -> &str {
 fn segment(name: &str) -> String {
     name.replace('~', "~0").replace('/', "~1")
 }
+
+static OPEN: Value = Value::Bool(true);
 
 const IGNORED: &[&str] = &[
     "title",
@@ -482,7 +490,7 @@ impl<'a> Node<'a> {
             values: None,
             properties: None,
             required: Vec::new(),
-            additional: None,
+            additional: Some(&OPEN),
             items: None,
             unique: false,
             encoding: None,
@@ -491,21 +499,33 @@ impl<'a> Node<'a> {
 
     /// The types a writer writes (narrowed by its `enum`).
     fn written_types(&self) -> Vec<Type> {
-        let declared: Vec<Type> = match (&self.types, self.values) {
-            (Some(types), _) => types.clone(),
-            (None, Some(values)) => values.iter().map(Type::of).collect(),
-            (None, None) => Type::EVERY.to_vec(),
+        // An enum writes its values only: `{"type":"number","enum":[1,2]}` writes integers.
+        let written: Vec<Type> = match self.values {
+            Some(values) => values
+                .iter()
+                .map(Type::of)
+                .filter(|&t| self.accepts(t))
+                .collect(),
+            None => self.types.clone().unwrap_or_else(|| Type::EVERY.to_vec()),
         };
         let mut types: Vec<Type> = Vec::new();
-        for t in declared {
+        for t in written {
             if !types.contains(&t) {
                 types.push(t);
             }
         }
-        if let Some(values) = self.values {
-            types.retain(|&t| values.iter().any(|v| t.covers(Type::of(v))));
-        }
         types
+    }
+
+    /// The schema of the properties the writer may write beyond the declared ones (see the
+    /// module docs), `None` when it writes none.
+    fn rest(&self) -> Option<&'a Value> {
+        match self.additional {
+            Some(Value::Bool(false)) => None,
+            Some(rest) => Some(rest),
+            None if self.properties.is_some_and(|p| !p.is_empty()) => None,
+            None => Some(&OPEN),
+        }
     }
 
     fn accepts(&self, t: Type) -> bool {
@@ -553,23 +573,30 @@ fn read(reader: &Value, written: &Value, path: &str, acc: &mut Acc) {
     }
 }
 
-/// The reader's union branches, nested unions flattened.
-fn flatten<'a>(branches: &'a [Value], path: &str, out: &mut Vec<Shape<'a>>) {
+/// The branches of a reader's union, nested unions flattened. A `oneOf` (at any level) is
+/// flattened only when its branches are disjoint, where exactly one and at least one are the same;
+/// otherwise it stays as one branch the checker cannot compare.
+fn flatten<'a>(branches: &'a [Value], one: bool, path: &str, out: &mut Vec<Shape<'a>>) {
+    let mut shapes = Vec::new();
     for branch in branches {
         match classify(branch, path) {
-            Shape::Union { branches, .. } => flatten(branches, path, out),
-            shape => out.push(shape),
+            Shape::Union { branches, one } => flatten(branches, one, path, &mut shapes),
+            shape => shapes.push(shape),
         }
+    }
+    if one && shapes.len() > 1 && !disjoint(&shapes) {
+        out.push(Shape::Unsupported(vec![format!(
+            "{}: `oneOf` branches that may overlap are not supported",
+            show(path)
+        )]));
+    } else {
+        out.extend(shapes);
     }
 }
 
 fn read_union(branches: &[Value], one: bool, writer: &Node<'_>, path: &str, acc: &mut Acc) {
     let mut shapes = Vec::new();
-    flatten(branches, path, &mut shapes);
-    if one && shapes.len() > 1 && !disjoint(&shapes) {
-        acc.unproven(path, "`oneOf` branches that may overlap are not supported");
-        return;
-    }
+    flatten(branches, one, path, &mut shapes);
     for t in writer.written_types() {
         let mut unproven = None;
         let mut typed = Vec::new();
@@ -697,29 +724,35 @@ fn read_object(r: &Node<'_>, w: &Node<'_>, path: &str, acc: &mut Acc) {
         };
         acc.refuse(&at(name), why);
     }
-    let refused = Value::Bool(false);
-    let open = Value::Bool(true);
-    let reader_rest = r.additional.unwrap_or(&open);
+    let reader_rest = r.additional.unwrap_or(&OPEN);
+    let closed = matches!(reader_rest, Value::Bool(false));
+    let writer_rest = w.rest();
+    // What the reader makes of one property the writer writes.
+    let take = |name: &str, written: &Value, acc: &mut Acc| match r.property(name) {
+        Some(reader) => read(reader, written, &at(name), acc),
+        None if closed => acc.refuse(&at(name), "written by the writer, refused by the reader"),
+        None => read(reader_rest, written, &at(name), acc),
+    };
     for (name, written) in w.properties.into_iter().flatten() {
-        match r.property(name) {
-            Some(reader) => read(reader, written, &at(name), acc),
-            None if *reader_rest == refused => {
-                acc.refuse(&at(name), "written by the writer, refused by the reader");
-            }
-            None => read(reader_rest, written, &at(name), acc),
+        take(name, written, acc);
+    }
+    // Required without being declared: written with the rest's schema, or anything.
+    for &name in &w.required {
+        if w.property(name).is_none() {
+            take(name, writer_rest.unwrap_or(&OPEN), acc);
         }
     }
-    // Undeclared properties: only a writer whose additionalProperties is a schema (a map) writes them.
-    let Some(rest @ Value::Object(_)) = w.additional else {
+    let Some(rest) = writer_rest else {
         return;
     };
+    // Undeclared properties: the reader's known ones may come with the rest's values.
     for (name, reader) in r.properties.into_iter().flatten() {
-        if w.property(name).is_none() {
+        if w.property(name).is_none() && !w.required.contains(&name.as_str()) {
             read(reader, rest, &at(name), acc);
         }
     }
     let rest_path = format!("{path}/additionalProperties");
-    if *reader_rest == refused {
+    if closed {
         acc.refuse(&rest_path, "written by the writer, refused by the reader");
     } else {
         read(reader_rest, rest, &rest_path, acc);
@@ -924,6 +957,352 @@ mod tests {
             &can_read(&objects, &json!({"type": "object"})),
             "/properties/a: required by the reader, absent from the writer",
         );
+    }
+
+    #[test]
+    fn open_writers_write_undeclared_properties() {
+        // `additionalProperties: true` writes any property: a closed reader refuses it.
+        let closed = json!({"type": "object", "properties": {"x": {"type": "integer"}}, "additionalProperties": false});
+        assert_incompatible(
+            &can_read(
+                &closed,
+                &json!({"type": "object", "additionalProperties": true}),
+            ),
+            "/additionalProperties: written by the writer, refused by the reader",
+        );
+        // Required without being declared: any value, so not an integer for sure.
+        let x =
+            json!({"type": "object", "properties": {"x": {"type": "integer"}}, "required": ["x"]});
+        assert_incompatible(
+            &can_read(&x, &json!({"type": "object", "required": ["x"]})),
+            "/properties/x: the reader does not accept string",
+        );
+        // `{}` (JsonNode, Any, serde_json::Value) writes anything, an object with any `a` included.
+        let reader = order(
+            json!({"meta": {"type": "object", "properties": {"a": {"type": "string"}}}}),
+            &["id", "meta"],
+        );
+        let writer = order(json!({"meta": {}}), &["id", "meta"]);
+        assert_incompatible(
+            &can_read(&reader, &writer),
+            "/properties/meta/properties/a: the reader does not accept",
+        );
+        assert_incompatible(
+            &can_read(&reader, &order(json!({"meta": true}), &["id", "meta"])),
+            "/properties/meta",
+        );
+        assert_incompatible(
+            &can_read(
+                &reader,
+                &order(json!({"meta": {"type": "object"}}), &["id", "meta"]),
+            ),
+            "/properties/meta/properties/a",
+        );
+        // A library struct (declared properties, no additionalProperties) writes only those.
+        let lib = order(
+            json!({"meta": {"type": "object", "properties": {"b": {"type": "integer"}}}}),
+            &["id", "meta"],
+        );
+        assert_eq!(can_read(&reader, &lib), Outcome::Compatible);
+        // An open reader reads the open writer.
+        assert_eq!(
+            can_read(
+                &json!({"type": "object"}),
+                &json!({"type": "object", "required": ["x"]})
+            ),
+            Outcome::Compatible
+        );
+    }
+
+    #[test]
+    fn a_nested_one_of_keeps_exactly_one() {
+        let reader = json!({"anyOf": [
+            {"oneOf": [{"type": "number"}, {"type": "integer"}]},
+            {"type": "string"},
+        ]});
+        let outcome = can_read(&reader, &json!({"type": "integer"}));
+        assert!(matches!(outcome, Outcome::CannotProve(_)), "{outcome:?}");
+        assert!(
+            reasons(&outcome).iter().any(|r| r.contains("`oneOf`")),
+            "{outcome:?}"
+        );
+        // The string branch still reads strings.
+        assert_eq!(
+            can_read(&reader, &json!({"type": "string"})),
+            Outcome::Compatible
+        );
+        // A disjoint nested oneOf is a plain union.
+        let disjoint = json!({"anyOf": [
+            {"oneOf": [{"type": "boolean"}, {"type": "integer"}]},
+            {"type": "null"},
+        ]});
+        assert_eq!(
+            can_read(&disjoint, &json!({"type": "integer"})),
+            Outcome::Compatible
+        );
+    }
+
+    #[test]
+    fn an_integer_enum_writes_integers() {
+        let writer = json!({"type": "number", "enum": [1, 2]});
+        assert_eq!(
+            can_read(&json!({"type": "integer"}), &writer),
+            Outcome::Compatible
+        );
+        assert_incompatible(
+            &can_read(
+                &json!({"type": "integer"}),
+                &json!({"type": "number", "enum": [1, 2.5]}),
+            ),
+            "/: the reader does not accept number",
+        );
+        // An enum value the writer's type refuses is never written.
+        assert_eq!(
+            can_read(
+                &json!({"type": "string"}),
+                &json!({"type": "string", "enum": ["a", 1]})
+            ),
+            Outcome::Compatible
+        );
+    }
+
+    /// (reader, writer, compatible?): an incompatible pair must never answer Compatible.
+    #[test]
+    fn soundness_table() {
+        let obj = |props: Value, required: Value, extra: Value| {
+            let mut s = json!({"type": "object", "properties": props, "required": required});
+            for (k, v) in extra.as_object().unwrap() {
+                s[k] = v.clone();
+            }
+            s
+        };
+        let none = json!({});
+        let closed = json!({"additionalProperties": false});
+        let s = json!({"type": "string"});
+        let i = json!({"type": "integer"});
+        let n = json!({"type": "number"});
+        let null = json!({"type": "null"});
+        let opt = |x: &Value| json!({"anyOf": [x, {"type": "null"}]});
+        let arr = |x: &Value| json!({"type": "array", "items": x});
+        let en = |v: Value| json!({"type": "string", "enum": v});
+        let cases: Vec<(&str, Value, Value, bool)> = vec![
+            // Objects, open and closed.
+            (
+                "same struct",
+                obj(json!({"a": s}), json!(["a"]), none.clone()),
+                obj(json!({"a": s}), json!(["a"]), none.clone()),
+                true,
+            ),
+            (
+                "open reader ignores extra",
+                obj(json!({"a": s}), json!(["a"]), none.clone()),
+                obj(json!({"a": s, "b": i}), json!(["a"]), none.clone()),
+                true,
+            ),
+            (
+                "closed reader refuses extra",
+                obj(json!({"a": s}), json!(["a"]), closed.clone()),
+                obj(json!({"a": s, "b": i}), json!(["a"]), none.clone()),
+                false,
+            ),
+            (
+                "closed reader, closed writer",
+                obj(json!({"a": s, "b": i}), json!([]), closed.clone()),
+                obj(json!({"a": s}), json!(["a"]), closed.clone()),
+                true,
+            ),
+            (
+                "closed reader, map writer",
+                obj(json!({}), json!([]), closed.clone()),
+                json!({"type": "object", "additionalProperties": s}),
+                false,
+            ),
+            (
+                "closed reader, true writer",
+                obj(json!({}), json!([]), closed.clone()),
+                json!(true),
+                false,
+            ),
+            (
+                "closed reader, {} writer",
+                obj(json!({}), json!([]), closed.clone()),
+                json!({}),
+                false,
+            ),
+            (
+                "closed reader, bare object writer",
+                obj(json!({}), json!([]), closed.clone()),
+                json!({"type": "object"}),
+                false,
+            ),
+            (
+                "required vs optional",
+                obj(json!({"a": s}), json!(["a"]), none.clone()),
+                obj(json!({"a": s}), json!([]), none.clone()),
+                false,
+            ),
+            (
+                "required vs absent",
+                obj(json!({"a": s}), json!(["a"]), none.clone()),
+                obj(json!({}), json!([]), none.clone()),
+                false,
+            ),
+            (
+                "required undeclared",
+                obj(json!({"a": i}), json!(["a"]), none.clone()),
+                json!({"type": "object", "required": ["a"]}),
+                false,
+            ),
+            (
+                "required undeclared, map of int",
+                obj(json!({"a": i}), json!(["a"]), none.clone()),
+                json!({"type": "object", "required": ["a"], "additionalProperties": i}),
+                true,
+            ),
+            (
+                "map of int, reader props string",
+                obj(json!({"a": s}), json!([]), none.clone()),
+                json!({"type": "object", "additionalProperties": i}),
+                false,
+            ),
+            (
+                "maps widen",
+                json!({"type": "object", "additionalProperties": n}),
+                json!({"type": "object", "additionalProperties": i}),
+                true,
+            ),
+            (
+                "maps narrow",
+                json!({"type": "object", "additionalProperties": i}),
+                json!({"type": "object", "additionalProperties": n}),
+                false,
+            ),
+            (
+                "any value as object",
+                json!({"type": "object"}),
+                json!({}),
+                false,
+            ),
+            // Nullable.
+            ("option reads value", opt(&s), s.clone(), true),
+            ("option reads null", opt(&s), null.clone(), true),
+            ("value reads option", s.clone(), opt(&s), false),
+            (
+                "type list narrows",
+                s.clone(),
+                json!({"type": ["string", "null"]}),
+                false,
+            ),
+            (
+                "type list widens",
+                json!({"type": ["string", "null"]}),
+                s.clone(),
+                true,
+            ),
+            ("option of other", opt(&s), i.clone(), false),
+            // Enums.
+            (
+                "enum widens",
+                en(json!(["a", "b", "c"])),
+                en(json!(["a", "b"])),
+                true,
+            ),
+            (
+                "enum narrows",
+                en(json!(["a"])),
+                en(json!(["a", "b"])),
+                false,
+            ),
+            ("enum reads free string", en(json!(["a"])), s.clone(), false),
+            ("string reads enum", s.clone(), en(json!(["a"])), true),
+            // Numbers.
+            ("number reads integer", n.clone(), i.clone(), true),
+            ("integer reads number", i.clone(), n.clone(), false),
+            ("string reads integer", s.clone(), i.clone(), false),
+            // Arrays.
+            ("items widen", arr(&n), arr(&i), true),
+            ("items narrow", arr(&i), arr(&n), false),
+            ("items any", arr(&i), json!({"type": "array"}), false),
+            ("items of nullable", arr(&s), arr(&opt(&s)), false),
+            (
+                "unique required",
+                json!({"type": "array", "items": s, "uniqueItems": true}),
+                arr(&s),
+                false,
+            ),
+            (
+                "unique given",
+                arr(&s),
+                json!({"type": "array", "items": s, "uniqueItems": true}),
+                true,
+            ),
+            (
+                "bytes vs string",
+                json!({"type": "string", "contentEncoding": "base64"}),
+                s.clone(),
+                false,
+            ),
+            // Unions.
+            (
+                "anyOf reader reads each",
+                json!({"anyOf": [s, i]}),
+                i.clone(),
+                true,
+            ),
+            (
+                "anyOf reader misses",
+                json!({"anyOf": [s, i]}),
+                json!({"type": "boolean"}),
+                false,
+            ),
+            (
+                "anyOf writer, reader one",
+                s.clone(),
+                json!({"anyOf": [s, i]}),
+                false,
+            ),
+            (
+                "anyOf both ways",
+                json!({"anyOf": [i, s]}),
+                json!({"anyOf": [s, i]}),
+                true,
+            ),
+            (
+                "oneOf disjoint reads",
+                json!({"oneOf": [s, i]}),
+                i.clone(),
+                true,
+            ),
+            ("oneOf writer", s.clone(), json!({"oneOf": [s, i]}), false),
+            ("oneOf overlap", json!({"oneOf": [n, i]}), i.clone(), false),
+            (
+                "anyOf of objects",
+                json!({"anyOf": [obj(json!({"a": s}), json!(["a"]), none.clone()), null]}),
+                obj(json!({"a": i}), json!(["a"]), none.clone()),
+                false,
+            ),
+            (
+                "anyOf of objects ok",
+                json!({"anyOf": [obj(json!({"a": n}), json!(["a"]), none.clone()), null]}),
+                obj(json!({"a": i}), json!(["a"]), none.clone()),
+                true,
+            ),
+            // Top level.
+            ("false reader", json!(false), s.clone(), false),
+            ("true reader", json!(true), json!({"allOf": []}), true),
+        ];
+        for (name, reader, writer, compatible) in cases {
+            let outcome = can_read(&reader, &writer);
+            if compatible {
+                assert_eq!(outcome, Outcome::Compatible, "{name}");
+            } else {
+                assert_ne!(
+                    outcome,
+                    Outcome::Compatible,
+                    "{name}: {reader} reading {writer}"
+                );
+            }
+        }
     }
 
     #[test]

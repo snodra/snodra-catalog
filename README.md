@@ -47,17 +47,31 @@ gets the reverse check of a payload:
 "Reads" means that every document the writer's schema accepts is accepted by the reader's. The checker
 compares the JSON Schema subset the official libraries generate:
 
-- `type` (one name or a list; `number` covers `integer`), `enum`, `contentEncoding`;
-- objects: `properties`, `required`, `additionalProperties` (`false`, or a schema for a map);
-- arrays: `items`, `uniqueItems`;
-- `anyOf` and `oneOf` (a reader reads a writer when one of its branches reads each writer branch;
-  `anyOf [X, {"type": "null"}]` is the libraries' optional value);
+- `type` (one name or a list; `number` covers `integer`), `enum` (a writer writes only its enum's
+  values, so `{"type":"number","enum":[1,2]}` writes integers);
+- strings: `contentEncoding` (bytes are `{"type":"string","contentEncoding":"base64"}`);
+- objects: `properties`, `required`, `additionalProperties` (`false`, `true`, or a schema for a map);
+- arrays: `items`, `uniqueItems` (sets);
+- `anyOf` and `oneOf`: a reader reads a writer when one of its branches reads each writer branch;
+  `anyOf [X, {"type": "null"}]` is the libraries' optional value. A `oneOf` whose branches may overlap
+  (same or overlapping types) cannot be proved;
 - `title`, `description`, `$schema`, `format`, `default` and `examples` are ignored.
 
-A writer writes only the properties it declares, so a reader that does not know a property ignores
-it, unless its `additionalProperties` is `false`. Any other keyword (`$ref`, `allOf`,
-`patternProperties`, `if`, `minimum`, …) answers **cannot prove**, naming the keyword: the checker
-never calls compatible what it cannot compare.
+What an object writer may write beyond the properties it declares:
+
+- nothing, when `additionalProperties` is `false`;
+- properties of the `additionalProperties` schema, when it is `true` or a schema (a map);
+- nothing, when it declares properties and says nothing about `additionalProperties`: that is the
+  libraries' shape for a struct or a class, and they write only the declared fields;
+- anything otherwise: `true`, `{}` (the libraries' `JsonNode`, `Any`, `serde_json::Value`, `interface{}`)
+  and `{"type": "object"}` without properties. A property it requires without declaring it may hold any
+  value (or the map's).
+
+A reader that does not know a property ignores it, unless its `additionalProperties` is `false`. Any
+other keyword (`$ref`, `$defs`, `allOf`, `patternProperties`, `if`, `const`, `minimum`, …) answers
+**cannot prove**, naming the keyword: the checker never calls compatible what it cannot compare. The
+response of a subscription query is generated with `$defs` (its initial and update documents), so it
+always answers cannot prove.
 
 Each answer comes with short reasons that name the JSON path, for example
 `/properties/total: required by the reader, absent from the writer`.
