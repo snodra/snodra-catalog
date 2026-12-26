@@ -356,6 +356,9 @@ impl Store {
                 record.contracts.len()
             ));
         }
+        // `first_seen`, `last_seen` and the `registered` entry's `at` are the hub's clock
+        // (`Record.at`, when it accepted the registration), not this add-on's: a late record
+        // keeps its time, and `LEAST`/`GREATEST` order records from several hubs.
         let at = record.at;
         // Each phase in key order, the phases in one order: concurrent records lock alike.
         let mut documents: BTreeMap<(String, &'static str, u32), (&Value, bool)> = BTreeMap::new();
@@ -969,6 +972,8 @@ fn check_doc(
     let name = role_name(line.role);
     let at = format!("{name} v{}", line.version);
     if let Some(recorded) = held.get(&line.version) {
+        // The content is the schema alone: a document registered again with only its
+        // `schemaOverride` flipped is the same content (the first flag recorded is kept).
         let hash = schema_hash(line.schema);
         if hash == recorded.hash {
             return (Verdict::Compatible, Vec::new());

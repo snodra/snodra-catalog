@@ -107,6 +107,18 @@ The migrations (`migrations/`) create:
   one transaction and idempotent: one version row per contract, and one `registered` audit entry per
   contract and instance, however many hubs record it.
 - **Health.** `SERVING` while at least one hub has the add-on registered and the database answers.
+- **Audit paging.** `Audit` pages by entry id, newest first (`before` is the previous page's `next`).
+  Ids are taken when a transaction starts writing and become visible when it commits, so an entry
+  whose transaction commits after a page was read, with an id below that page's last, is not on the
+  next page; it shows on a fresh first read. Acceptable for an audit view, which is read again from
+  the top.
+- **Admin commands, one at a time per contract.** The commands on one contract (and `SetPolicy` on
+  one type) run one after the other, so each audit entry names the state the previous one left.
+  `Deprecate` refuses a retired contract (also one whose retirement date has passed):
+  `Undeprecate` it first.
+- **Clocks.** A version's first and last seen and a `registered` entry's time are the hub's clock
+  (`Record.at`, when it accepted the registration); admin entries and the lifecycle use the
+  add-on's.
 - **Audit retention.** Entries older than `SNODRA_CATALOG_AUDIT_RETENTION_DAYS` are deleted hourly.
   Versions, documents, policies and lifecycle are never deleted.
 - **Backups.** The database is the only state: back it up like any PostgreSQL database. A hub keeps
