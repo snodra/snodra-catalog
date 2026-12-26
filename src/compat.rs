@@ -21,6 +21,10 @@
 //!
 //! A property the writer requires without declaring it is written with the rest's schema, or with
 //! any value when the rest is closed.
+//!
+//! A checked-in override schema is hand-written, so it is read as standard JSON Schema: an
+//! override writer that declares properties and says nothing about `additionalProperties` may
+//! write any other property ([`ReadOptions`], [`check_line_with`]).
 
 use std::fmt;
 use std::str::FromStr;
@@ -150,8 +154,43 @@ pub fn directions(policy: Policy, role: Role) -> &'static [Direction] {
 /// directions (`FULL`) each reason starts with its direction (`new reads old: …`); against
 /// several older versions, with the version's position in `older` (`older #1: …`, 1 the oldest).
 pub fn check_line(policy: PolicySpec, role: Role, new: &Value, older: &[&Value]) -> Outcome {
+    let new = Doc::generated(new);
+    let older: Vec<Doc<'_>> = older.iter().map(|v| Doc::generated(v)).collect();
+    check_line_with(policy, role, new, &older)
+}
+
+/// One document of a version line, and whether it is a checked-in override (hand-written, so
+/// read as standard JSON Schema: an object without `additionalProperties` writes any property).
+#[derive(Debug, Clone, Copy)]
+pub struct Doc<'a> {
+    pub schema: &'a Value,
+    pub schema_override: bool,
+}
+
+impl<'a> Doc<'a> {
+    /// A document the library generated from the message type.
+    pub fn generated(schema: &'a Value) -> Doc<'a> {
+        Doc {
+            schema,
+            schema_override: false,
+        }
+    }
+}
+
+/// How [`can_read_with`] reads the writer.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ReadOptions {
+    /// The writer is a checked-in override: an object that declares properties without
+    /// `additionalProperties` may write any other property (standard JSON Schema), instead of
+    /// only the declared ones (the libraries' generated shape).
+    pub writer_is_override: bool,
+}
+
+/// [`check_line`] over documents that may be checked-in overrides: in each comparison the writer's
+/// [`Doc::schema_override`] decides how its undeclared properties are read ([`ReadOptions`]).
+pub fn check_line_with(policy: PolicySpec, role: Role, new: Doc<'_>, older: &[Doc<'_>]) -> Outcome {
     let dirs = directions(policy.policy, role);
-    let targets: Vec<(usize, &Value)> = if policy.transitive {
+    let targets: Vec<(usize, Doc<'_>)> = if policy.transitive {
         older.iter().copied().enumerate().collect()
     } else {
         older
@@ -165,10 +204,17 @@ pub fn check_line(policy: PolicySpec, role: Role, new: &Value, older: &[&Value])
     let mut acc = Acc::default();
     for &(index, old) in &targets {
         for &dir in dirs {
-            let outcome = match dir {
-                Direction::NewReadsOld => can_read(new, old),
-                Direction::OldReadsNew => can_read(old, new),
+            let (reader, writer) = match dir {
+                Direction::NewReadsOld => (new, old),
+                Direction::OldReadsNew => (old, new),
             };
+            let outcome = can_read_with(
+                reader.schema,
+                writer.schema,
+                ReadOptions {
+                    writer_is_override: writer.schema_override,
+                },
+            );
             let mut prefix = String::new();
             if targets.len() > 1 {
                 prefix.push_str(&format!("older #{}: ", index + 1));
@@ -193,7 +239,12 @@ pub fn check_line(policy: PolicySpec, role: Role, new: &Value, older: &[&Value])
 
 /// Whether every document `written` accepts is accepted by `reader`.
 pub fn can_read(reader: &Value, written: &Value) -> Outcome {
-    let mut acc = Acc::default();
+    can_read_with(reader, written, ReadOptions::default())
+}
+
+/// [`can_read`] with the writer read as `options` say.
+pub fn can_read_with(reader: &Value, written: &Value, options: ReadOptions) -> Outcome {
+    let mut acc = Acc::with(options);
     read(reader, written, "", &mut acc);
     acc.outcome()
 }
@@ -203,9 +254,26 @@ pub fn can_read(reader: &Value, written: &Value) -> Outcome {
 struct Acc {
     incompatible: Vec<String>,
     unproven: Vec<String>,
+    /// The writer is a checked-in override: its missing `additionalProperties` means open.
+    writer_override: bool,
 }
 
 impl Acc {
+    fn with(options: ReadOptions) -> Acc {
+        Acc {
+            writer_override: options.writer_is_override,
+            ..Acc::default()
+        }
+    }
+
+    /// An empty accumulator under the same options.
+    fn trial(&self) -> Acc {
+        Acc {
+            writer_override: self.writer_override,
+            ..Acc::default()
+        }
+    }
+
     fn is_clean(&self) -> bool {
         self.incompatible.is_empty() && self.unproven.is_empty()
     }
@@ -518,12 +586,13 @@ impl<'a> Node<'a> {
     }
 
     /// The schema of the properties the writer may write beyond the declared ones (see the
-    /// module docs), `None` when it writes none.
-    fn rest(&self) -> Option<&'a Value> {
+    /// module docs), `None` when it writes none. A checked-in override (`hand_written`) is read
+    /// as standard JSON Schema: no `additionalProperties` means any property.
+    fn rest(&self, hand_written: bool) -> Option<&'a Value> {
         match self.additional {
             Some(Value::Bool(false)) => None,
             Some(rest) => Some(rest),
-            None if self.properties.is_some_and(|p| !p.is_empty()) => None,
+            None if !hand_written && self.properties.is_some_and(|p| !p.is_empty()) => None,
             None => Some(&OPEN),
         }
     }
@@ -602,7 +671,7 @@ fn read_union(branches: &[Value], one: bool, writer: &Node<'_>, path: &str, acc:
         let mut typed = Vec::new();
         let mut read_by_one = false;
         for shape in &shapes {
-            let mut trial = Acc::default();
+            let mut trial = acc.trial();
             match shape {
                 Shape::Any => {
                     read_by_one = true;
@@ -726,7 +795,7 @@ fn read_object(r: &Node<'_>, w: &Node<'_>, path: &str, acc: &mut Acc) {
     }
     let reader_rest = r.additional.unwrap_or(&OPEN);
     let closed = matches!(reader_rest, Value::Bool(false));
-    let writer_rest = w.rest();
+    let writer_rest = w.rest(acc.writer_override);
     // What the reader makes of one property the writer writes.
     let take = |name: &str, written: &Value, acc: &mut Acc| match r.property(name) {
         Some(reader) => read(reader, written, &at(name), acc),
@@ -1011,6 +1080,107 @@ mod tests {
                 &json!({"type": "object", "required": ["x"]})
             ),
             Outcome::Compatible
+        );
+    }
+
+    #[test]
+    fn an_override_writer_without_additional_properties_is_open() {
+        // A checked-in override is hand-written: standard JSON Schema, so declaring properties
+        // without `additionalProperties` lets it write any other property.
+        let closed = json!({"type": "object", "properties": {"id": {"type": "string"}}, "additionalProperties": false});
+        let writer = json!({"type": "object", "properties": {"id": {"type": "string"}}});
+        assert_eq!(can_read(&closed, &writer), Outcome::Compatible);
+        let hand = ReadOptions {
+            writer_is_override: true,
+        };
+        assert_incompatible(
+            &can_read_with(&closed, &writer, hand),
+            "/additionalProperties: written by the writer, refused by the reader",
+        );
+        // A reader property the override does not declare may come with any value.
+        let reader = order(json!({"total": {"type": "number"}}), &["id"]);
+        let old = order(json!({}), &["id"]);
+        assert_eq!(can_read(&reader, &old), Outcome::Compatible);
+        assert_incompatible(
+            &can_read_with(&reader, &old, hand),
+            "/properties/total: the reader does not accept",
+        );
+        // Nested objects of an override are open too.
+        let nested_reader = order(
+            json!({"meta": {"type": "object", "properties": {"a": {"type": "string"}}}}),
+            &["id", "meta"],
+        );
+        let nested_writer = order(
+            json!({"meta": {"type": "object", "properties": {"b": {"type": "integer"}}}}),
+            &["id", "meta"],
+        );
+        assert_eq!(
+            can_read(&nested_reader, &nested_writer),
+            Outcome::Compatible
+        );
+        assert_incompatible(
+            &can_read_with(&nested_reader, &nested_writer, hand),
+            "/properties/meta/properties/a",
+        );
+    }
+
+    #[test]
+    fn check_line_with_reads_each_writer_by_its_own_flag() {
+        let closed_new = json!({"type": "object", "properties": {"id": {"type": "string"}}, "required": ["id"], "additionalProperties": false});
+        let old =
+            json!({"type": "object", "properties": {"id": {"type": "string"}}, "required": ["id"]});
+        let backward = spec("BACKWARD");
+        // Payload, BACKWARD: the new reads the old; the old one is the writer.
+        let generated_old = Doc::generated(&old);
+        let override_old = Doc {
+            schema: &old,
+            schema_override: true,
+        };
+        assert_eq!(
+            check_line_with(
+                backward,
+                Role::Payload,
+                Doc::generated(&closed_new),
+                &[generated_old]
+            ),
+            Outcome::Compatible
+        );
+        assert_eq!(
+            check_line(backward, Role::Payload, &closed_new, &[&old]),
+            Outcome::Compatible,
+            "check_line reads generated documents"
+        );
+        assert_incompatible(
+            &check_line_with(
+                backward,
+                Role::Payload,
+                Doc::generated(&closed_new),
+                &[override_old],
+            ),
+            "written by the writer, refused by the reader",
+        );
+        // The new document's flag does not matter when it is the reader.
+        let override_new = Doc {
+            schema: &closed_new,
+            schema_override: true,
+        };
+        assert_eq!(
+            check_line_with(backward, Role::Payload, override_new, &[generated_old]),
+            Outcome::Compatible
+        );
+        // Response, BACKWARD: the old reads the new, so the new one's flag decides.
+        let open_new = Doc {
+            schema: &old,
+            schema_override: true,
+        };
+        assert_incompatible(
+            &check_line_with(
+                backward,
+                Role::Response,
+                open_new,
+                &[Doc::generated(&closed_new)],
+            ),
+            "written by the writer, refused by the reader",
         );
     }
 

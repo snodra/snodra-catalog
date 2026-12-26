@@ -21,8 +21,96 @@ each new document version against the recorded ones under the type's compatibili
 the deprecation and retirement of contracts and an audit of who changed what. Every hub reads the
 same history, so a pod that registers on any hub is checked the same way.
 
-> This repository is new: the compatibility checker is here; the add-on's runtime, its image and its
-> documentation follow.
+> This repository is new: the checker, the store and the handlers are here; the `check` command for
+> CI, the image and the release pipeline follow, with a Snodra Server release that calls the add-on.
+
+## Running it
+
+```sh
+SNODRA_SERVER_ADDRESS=static://hub:7000 \
+SNODRA_CATALOG_DATABASE_URL=postgres://catalog:secret@db:5432/catalog \
+snodra-catalog
+```
+
+It registers with every hub as the service `snodra-catalog` (the library sets `SNODRA_SERVICE_NAME`
+to it when unset) and runs its migrations at startup. Several replicas may run against one database.
+
+- `snodra-catalog` runs it;
+- `snodra-catalog --health-check` probes the local gRPC health service (exit 0 when `SERVING`);
+- `snodra-catalog --version` prints the version.
+
+## Settings
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `SNODRA_CATALOG_DATABASE_URL` | required | the PostgreSQL database, `postgres://user:password@host:port/db` (never logged) |
+| `SNODRA_CATALOG_ENFORCEMENT` | `warn` | `warn`: the hubs accept an incompatible or content-changed registration with a warning; `refuse`: they refuse it |
+| `SNODRA_CATALOG_DEFAULT_POLICY` | `BACKWARD` | the policy of a type without its own (see [Compatibility](#compatibility)) |
+| `SNODRA_CATALOG_AUDIT_RETENTION_DAYS` | `400` | how long audit entries are kept; `0` keeps them for ever |
+| `SNODRA_CATALOG_HEALTH_LISTEN` | `0.0.0.0:7090` | the gRPC health service (`grpc.health.v1.Health`), or `off` |
+| `SNODRA_OTLP_ENDPOINT` | unset | where metrics are pushed over OTLP gRPC; unset exports nothing |
+
+The hub connection is the library's: `SNODRA_SERVER_ADDRESS`, `SNODRA_SERVER_TOKEN` (or OAuth2, mTLS)
+and the other `SNODRA_*` settings of `snodra-messaging`. Logs are JSON lines on stdout, filtered by
+`RUST_LOG` (default `info`). An unknown `SNODRA_CATALOG_*` variable is a startup warning; a wrong value
+stops the start with a message naming the variable.
+
+## The reserved types
+
+The hubs call the add-on through the types `snodra.catalog.*`, JSON payloads in camelCase. A hub
+refuses their registration from any service but `snodra-catalog`.
+
+| Type | Kind | What it does |
+|---|---|---|
+| `snodra.catalog.Check` | query | how each contract (at most 256) compares with the history; records nothing |
+| `snodra.catalog.Record` | command | records the contracts of a registration a hub accepted (the hubs only) |
+| `snodra.catalog.History` | query | the recorded versions, a page (at most 500) at a time |
+| `snodra.catalog.Lifecycle` | query | every deprecated or retired contract and every type's own policy |
+| `snodra.catalog.Audit` | query | the audit trail, newest first, a page at a time |
+| `snodra.catalog.SetPolicy` | command | sets a type's policy |
+| `snodra.catalog.Deprecate` | command | deprecates a contract, with a message and an optional retirement date |
+| `snodra.catalog.Undeprecate` | command | makes a contract active again |
+| `snodra.catalog.Retire` | command | retires a contract now |
+
+A contract is the routing identity: `(type, payload version, response version)` for a command or a
+query, `(type, payload version)` for an event (response version 0). `Check` answers per contract
+one verdict, the worst of its lines: `retired`, `content-changed`, `incompatible`, `cannot-prove`,
+`compatible` or `new`, with the policy, the reasons, the lifecycle and the add-on's enforcement.
+
+- a document version not recorded is compared with the lower versions of its line, or answers
+  `new` when there is none;
+- a recorded version with the same canonical content (keys sorted, no insignificant whitespace) is
+  `compatible`: nothing new; with other content, `content-changed` (the first content is kept);
+- a contract retired, or deprecated with a retirement date that has passed, is `retired`.
+
+The admin commands carry the `actor` the hub sets from the caller (its ACL entry, JWT subject or
+dashboard token); a command without one is refused. A refusal (a missing actor, an unknown policy,
+a limit too high) is a handler error with a short message and the details `{"code":"INVALID_REQUEST"}`,
+which the hub answers as `INVALID_REQUEST`; a database failure has the details
+`{"code":"UNAVAILABLE"}`.
+
+## Tables
+
+The migrations (`migrations/`) create:
+
+| Table | Holds |
+|---|---|
+| `catalog_versions` | one row per contract: both documents, their SHA-256, first and last seen, the services that registered it |
+| `catalog_documents` | the version lines: per type, role (`payload`, `response`, `event`) and version, the first document recorded and whether it is a checked-in override |
+| `catalog_policies` | a type's own policy (none: the default) |
+| `catalog_lifecycle` | a contract's state (`deprecated`, `retired`), message and retirement date (none: active) |
+| `catalog_audit` | at, actor, hub id, action (`registered`, `policy-set`, `deprecated`, `undeprecated`, `retired`), subject and detail |
+
+## Operation
+
+- **Several hubs, several replicas.** Every hub that accepts a registration records it. Each write is
+  one transaction and idempotent: one version row per contract, and one `registered` audit entry per
+  contract and instance, however many hubs record it.
+- **Health.** `SERVING` while at least one hub has the add-on registered and the database answers.
+- **Audit retention.** Entries older than `SNODRA_CATALOG_AUDIT_RETENTION_DAYS` are deleted hourly.
+  Versions, documents, policies and lifecycle are never deleted.
+- **Backups.** The database is the only state: back it up like any PostgreSQL database. A hub keeps
+  only caches.
 
 ## Compatibility
 
@@ -67,6 +155,10 @@ What an object writer may write beyond the properties it declares:
   and `{"type": "object"}` without properties. A property it requires without declaring it may hold any
   value (or the map's).
 
+A checked-in override schema (`schemaOverride` in a registration) is hand-written, so it is read as
+standard JSON Schema: an override that declares properties without `additionalProperties` may write
+any other property.
+
 A reader that does not know a property ignores it, unless its `additionalProperties` is `false`. Any
 other keyword (`$ref`, `$defs`, `allOf`, `patternProperties`, `if`, `const`, `minimum`, …) answers
 **cannot prove**, naming the keyword: the checker never calls compatible what it cannot compare. The
@@ -79,6 +171,8 @@ Each answer comes with short reasons that name the JSON path, for example
 ## Contributing
 
 Branches off `main`, conventional commits, a pull request with a green workflow.
+
+The tests run PostgreSQL 18 in containers: Docker must be running.
 
 ```sh
 cargo test
