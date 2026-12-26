@@ -1,0 +1,51 @@
+# `cross` builds run inside its own container (Ubuntu 16.04 to 20.04 images), so what the build
+# scripts need is installed there before cargo runs. cross 0.2.5 runs these lines in one shell with
+# `eval`: the first one makes any failing line stop the image build, so every line is one command
+# (`set -e` does not stop inside an `a && b` list).
+# - protoc 29.3, the version the release workflow installs on its native runners
+#   (arduino/setup-protoc), from the protobuf release and checked against its SHA-256. The images'
+#   own protobuf-compiler is too old for proto3 on Ubuntu 16.04 (2.6.1). The snodra-messaging
+#   build script runs it to generate the hub client.
+[target.x86_64-unknown-linux-gnu]
+pre-build = [
+    "set -e",
+    "apt-get update",
+    "apt-get install -y --no-install-recommends unzip",
+    "curl -fsSL -o /tmp/protoc.zip https://github.com/protocolbuffers/protobuf/releases/download/v29.3/protoc-29.3-linux-x86_64.zip",
+    "echo '3e866620c5be27664f3d2fa2d656b5f3e09b5152b42f1bedbf427b333e90021a  /tmp/protoc.zip' | sha256sum -c -",
+    "unzip -q -o /tmp/protoc.zip -d /usr/local bin/protoc 'include/*'",
+    "rm /tmp/protoc.zip",
+]
+
+[target.aarch64-unknown-linux-gnu]
+pre-build = [
+    "set -e",
+    "apt-get update",
+    "apt-get install -y --no-install-recommends unzip",
+    "curl -fsSL -o /tmp/protoc.zip https://github.com/protocolbuffers/protobuf/releases/download/v29.3/protoc-29.3-linux-x86_64.zip",
+    "echo '3e866620c5be27664f3d2fa2d656b5f3e09b5152b42f1bedbf427b333e90021a  /tmp/protoc.zip' | sha256sum -c -",
+    "unzip -q -o /tmp/protoc.zip -d /usr/local bin/protoc 'include/*'",
+    "rm /tmp/protoc.zip",
+]
+
+[target.x86_64-unknown-linux-musl]
+pre-build = [
+    "set -e",
+    "apt-get update",
+    "apt-get install -y --no-install-recommends unzip",
+    "curl -fsSL -o /tmp/protoc.zip https://github.com/protocolbuffers/protobuf/releases/download/v29.3/protoc-29.3-linux-x86_64.zip",
+    "echo '3e866620c5be27664f3d2fa2d656b5f3e09b5152b42f1bedbf427b333e90021a  /tmp/protoc.zip' | sha256sum -c -",
+    "unzip -q -o /tmp/protoc.zip -d /usr/local bin/protoc 'include/*'",
+    "rm /tmp/protoc.zip",
+]
+
+[target.aarch64-unknown-linux-musl]
+pre-build = [
+    "set -e",
+    "apt-get update",
+    "apt-get install -y --no-install-recommends unzip",
+    "curl -fsSL -o /tmp/protoc.zip https://github.com/protocolbuffers/protobuf/releases/download/v29.3/protoc-29.3-linux-x86_64.zip",
+    "echo '3e866620c5be27664f3d2fa2d656b5f3e09b5152b42f1bedbf427b333e90021a  /tmp/protoc.zip' | sha256sum -c -",
+    "unzip -q -o /tmp/protoc.zip -d /usr/local bin/protoc 'include/*'",
+    "rm /tmp/protoc.zip",
+]

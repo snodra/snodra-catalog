@@ -14,6 +14,7 @@ use futures::FutureExt;
 use snodra_messaging::{Config, MessagingError, SnodraMessaging};
 use tokio_util::sync::CancellationToken;
 
+pub mod cli;
 pub mod compat;
 pub mod handlers;
 pub mod health;

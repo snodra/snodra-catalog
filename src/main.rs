@@ -4,19 +4,24 @@
 //! - `snodra-catalog` runs it (settings from the environment);
 //! - `snodra-catalog --health-check` probes the local catalogue's gRPC health service (the
 //!   image's `HEALTHCHECK`) and exits 0 when it is `SERVING`, 1 otherwise;
-//! - `snodra-catalog --version` prints the version.
+//! - `snodra-catalog --version` prints the version;
+//! - `snodra-catalog check …` asks the catalogue, through a hub, how a schema file compares with
+//!   the recorded history (a CI step, see [`snodra_catalog::cli`]).
 
 use std::process::ExitCode;
 use std::time::Duration;
 
-use snodra_catalog::{SERVICE, Settings, health, telemetry};
+use snodra_catalog::{SERVICE, Settings, cli, health, telemetry};
 use snodra_messaging::Config;
 
-const USAGE: &str = "usage:\n  snodra-catalog                 run the catalogue\n  snodra-catalog --health-check  probe the local catalogue's gRPC health service\n  snodra-catalog --version       print the version";
+const USAGE: &str = "usage:\n  snodra-catalog                 run the catalogue\n  snodra-catalog --health-check  probe the local catalogue's gRPC health service\n  snodra-catalog --version       print the version\n  snodra-catalog check ...       check a schema file against the catalogue (snodra-catalog check --help)";
 const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().map(String::as_str) == Some("check") {
+        return check(&args[1..]);
+    }
     let mode = match args.iter().map(String::as_str).collect::<Vec<_>>()[..] {
         [] => Mode::Run,
         ["--health-check"] => Mode::HealthCheck,
@@ -49,6 +54,39 @@ fn main() -> ExitCode {
             Mode::Run => run().await,
         }
     })
+}
+
+/// `snodra-catalog check …`: exit 0 pass, 1 fail, 2 usage or connection error.
+fn check(args: &[String]) -> ExitCode {
+    if args.iter().any(|a| a == "--help" || a == "-h") {
+        println!("{}", cli::USAGE);
+        return ExitCode::SUCCESS;
+    }
+    let parsed = match cli::parse(args) {
+        Ok(parsed) => parsed,
+        Err(e) => {
+            eprintln!("snodra-catalog check: {e}\n\n{}", cli::USAGE);
+            return ExitCode::from(cli::EXIT_ERROR);
+        }
+    };
+    // The library's settings (address, token, TLS, OAuth2) from the environment, as the check
+    // service. Set before any thread exists, so changing the environment is sound.
+    // SAFETY: single-threaded here: no runtime or other thread has started.
+    unsafe { std::env::set_var("SNODRA_SERVICE_NAME", cli::CHECK_SERVICE) };
+    let config = match Config::from_env() {
+        Ok(config) => config,
+        Err(e) => {
+            eprintln!("snodra-catalog check: invalid hub settings: {e}");
+            return ExitCode::from(cli::EXIT_ERROR);
+        }
+    };
+    match tokio::runtime::Runtime::new() {
+        Ok(runtime) => ExitCode::from(runtime.block_on(cli::run(parsed, config))),
+        Err(e) => {
+            eprintln!("snodra-catalog check: cannot start the runtime: {e}");
+            ExitCode::from(cli::EXIT_ERROR)
+        }
+    }
 }
 
 enum Mode {

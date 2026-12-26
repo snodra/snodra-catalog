@@ -1,3 +1,7 @@
+<p align="center">
+  <img alt="Snodra Catalog mascot" src="docs/assets/brand/svg/snodra-catalog.svg" width="160">
+</p>
+
 <h1 align="center">Snodra Catalog</h1>
 
 <p align="center">
@@ -5,6 +9,9 @@
 </p>
 
 <p align="center">
+  <a href="https://github.com/snodra/snodra-catalog/actions/workflows/ci.yml"><img alt="ci" src="https://github.com/snodra/snodra-catalog/actions/workflows/ci.yml/badge.svg"></a>
+  <a href="https://github.com/snodra/snodra-catalog/releases"><img alt="release" src="https://img.shields.io/github/v/release/snodra/snodra-catalog"></a>
+  <a href="https://hub.docker.com/r/snodra/snodra-catalog"><img alt="docker" src="https://img.shields.io/docker/v/snodra/snodra-catalog?label=docker"></a>
   <img alt="Rust" src="https://img.shields.io/badge/Rust-1.99.1-000000?logo=rust&logoColor=white">
   <a href="https://snodra.damoreira.com/docs/"><img alt="docs" src="https://img.shields.io/badge/docs-snodra.damoreira.com-0B5FFF"></a>
   <a href="LICENSE"><img alt="license" src="https://img.shields.io/badge/license-Apache--2.0-blue"></a>
@@ -21,10 +28,44 @@ each new document version against the recorded ones under the type's compatibili
 the deprecation and retirement of contracts and an audit of who changed what. Every hub reads the
 same history, so a pod that registers on any hub is checked the same way.
 
-> This repository is new: the checker, the store and the handlers are here; the `check` command for
-> CI, the image and the release pipeline follow, with a Snodra Server release that calls the add-on.
+- **History.** Every contract version any hub accepted, with both documents, first and last seen,
+  and the services that registered it.
+- **Compatibility.** Each new document version is checked against the recorded ones under the
+  type's policy (`BACKWARD` by default); the hubs warn about, or refuse, a breaking registration.
+- **Lifecycle.** Deprecate a contract (with a message and a retirement date) or retire it; the hubs
+  tell its callers and refuse new registrations of a retired contract.
+- **Audit.** Who registered, set a policy, deprecated or retired what, and when.
+- **A CI check.** `snodra-catalog check` asks the catalogue whether a schema file would break its
+  readers before anything is deployed.
 
-## Running it
+> The hubs call the add-on from the next Snodra Server release. With an
+> earlier hub, the add-on registers and answers `Check`, but no hub records registrations.
+
+## Quick start
+
+A hub, PostgreSQL and the add-on with Docker Compose:
+
+```yaml
+services:
+  snodra-server:
+    image: snodra/snodra-server:latest
+    ports: ["7000:7000", "7001:7001"]
+  catalog-db:
+    image: postgres:18
+    environment:
+      POSTGRES_USER: catalog
+      POSTGRES_PASSWORD: secret
+      POSTGRES_DB: catalog
+  snodra-catalog:
+    image: snodra/snodra-catalog:0.1.0
+    environment:
+      SNODRA_SERVER_ADDRESS: static://snodra-server:7000
+      SNODRA_CATALOG_DATABASE_URL: postgres://catalog:secret@catalog-db:5432/catalog
+    depends_on: [snodra-server, catalog-db]
+```
+
+Or the binary from a [release](https://github.com/snodra/snodra-catalog/releases) (Linux, macOS,
+Windows):
 
 ```sh
 SNODRA_SERVER_ADDRESS=static://hub:7000 \
@@ -36,8 +77,10 @@ It registers with every hub as the service `snodra-catalog` (the library sets `S
 to it when unset) and runs its migrations at startup. Several replicas may run against one database.
 
 - `snodra-catalog` runs it;
-- `snodra-catalog --health-check` probes the local gRPC health service (exit 0 when `SERVING`);
-- `snodra-catalog --version` prints the version.
+- `snodra-catalog --health-check` probes the local gRPC health service (exit 0 when `SERVING`; the
+  image's `HEALTHCHECK`);
+- `snodra-catalog --version` prints the version;
+- `snodra-catalog check …` checks a schema file against the catalogue (see [The CI check](#the-ci-check)).
 
 ## Settings
 
@@ -54,6 +97,67 @@ The hub connection is the library's: `SNODRA_SERVER_ADDRESS`, `SNODRA_SERVER_TOK
 and the other `SNODRA_*` settings of `snodra-messaging`. Logs are JSON lines on stdout, filtered by
 `RUST_LOG` (default `info`). An unknown `SNODRA_CATALOG_*` variable is a startup warning; a wrong value
 stops the start with a message naming the variable.
+
+## The CI check
+
+`snodra-catalog check` asks the catalogue, through a hub, how a schema file compares with the
+recorded history, before the service carrying it is deployed. It connects as the service
+`snodra-catalog-check`, registers no handler, sends one `snodra.catalog.Check` query and records
+nothing.
+
+```sh
+snodra-catalog check --hub hub.example.com:7000 --token "$SNODRA_SERVER_TOKEN" \
+  --type orders.PlaceOrder --kind command \
+  --payload-version 2 --schema schemas/orders.PlaceOrder.v2.json \
+  --response-version 1 --response-schema schemas/orders.PlaceOrder.reply.v1.json
+```
+
+```text
+incompatible: command orders.PlaceOrder v2/1 (policy BACKWARD)
+  payload v2: /properties/total: required by the reader, absent from the writer
+```
+
+| Argument | Meaning |
+|---|---|
+| `--hub` | the hub's gRPC address (`host:port`, `static://host:port`, `dns:///name:port`); default `SNODRA_SERVER_ADDRESS` |
+| `--token` | the hub token; default `SNODRA_SERVER_TOKEN` (or `SNODRA_SERVER_TOKEN_FILE`). TLS and OAuth2 come from the library's `SNODRA_SERVER_*` variables |
+| `--type`, `--kind` | the message type and `command`, `query` or `event` |
+| `--payload-version`, `--schema` | the payload's version and its JSON Schema file |
+| `--response-version`, `--response-schema` | the response's version and file (commands and queries; an event has none) |
+| `--strict` | fail when the checker cannot prove compatibility |
+| `--generated` | the files were generated by a Snodra library, not written by hand (see below) |
+
+It prints one line with the verdict, the contract, the policy and the lifecycle, then one line per
+reason. Exit codes:
+
+| Exit | When |
+|---|---|
+| `0` | `compatible`, `new`, or `cannot-prove` without `--strict` |
+| `1` | `incompatible`, `content-changed`, `retired`, or `cannot-prove` with `--strict` |
+| `2` | a usage error, an unreadable file, a hub that does not answer or refuses the session, or no catalogue registered on the hub |
+
+A file is read as a checked-in override (`schemaOverride: true`): standard JSON Schema, where an
+object without `additionalProperties` is open. That is what a hand-written schema in a repository
+usually is. Pass `--generated` for a file a library generated (for example one exported from a
+service's declared contract): the checker then reads an object that declares properties without
+`additionalProperties` as closed, as the libraries write it (see [Compatibility](#compatibility)).
+
+A GitHub Actions step (pin the release you want):
+
+```yaml
+- name: the contract stays compatible
+  env:
+    SNODRA_SERVER_TOKEN: ${{ secrets.SNODRA_SERVER_TOKEN }}
+  run: |
+    curl -fsSL https://github.com/snodra/snodra-catalog/releases/download/v0.1.0/snodra-catalog-v0.1.0-x86_64-unknown-linux-musl.tar.gz | tar xz
+    ./snodra-catalog check --hub hub.example.com:7000 \
+      --type orders.PlaceOrder --kind command \
+      --payload-version 2 --schema schemas/orders.PlaceOrder.v2.json \
+      --response-version 1 --response-schema schemas/orders.PlaceOrder.reply.v1.json
+```
+
+On a hub with access control, the check service needs an ACL entry like any caller (a token for
+`snodra-catalog-check`) and the right to send `snodra.catalog.Check`.
 
 ## The reserved types
 
@@ -121,6 +225,11 @@ The migrations (`migrations/`) create:
   add-on's.
 - **Audit retention.** Entries older than `SNODRA_CATALOG_AUDIT_RETENTION_DAYS` are deleted hourly.
   Versions, documents, policies and lifecycle are never deleted.
+- **Access control.** From the Snodra Server release that calls the add-on, the hub's ACL entry of
+  the add-on needs `catalog = true` (only it may register `snodra.catalog.*`), and an admin who sets
+  policies, deprecates or retires needs `catalog-admin = true` (or the dashboard write token).
+- **Image.** `snodra/snodra-catalog:X.Y.Z` is distroless and runs as `nonroot`; its `HEALTHCHECK`
+  runs `--health-check` on port 7090.
 - **Backups.** The database is the only state: back it up like any PostgreSQL database. A hub keeps
   only caches.
 
@@ -184,18 +293,41 @@ Each answer comes with short reasons that name the JSON path, for example
 
 Branches off `main`, conventional commits, a pull request with a green workflow.
 
-The tests run PostgreSQL 18 in containers: Docker must be running.
+The tests run PostgreSQL 18 in containers, and the end-to-end test (`tests/e2e.rs`) a hub from its
+image, named in full by `SNODRA_SERVER_IMAGE` (CI pins it in `.github/workflows/ci.yml`; the
+repository variable `SNODRA_SERVER_VERSION` overrides the pin). Docker must be running.
 
 ```sh
-cargo test
+SNODRA_SERVER_IMAGE=snodra/snodra-server:0.11.1 cargo test -- --test-threads=1
 cargo clippy --all-targets -- -D warnings
 cargo fmt --check
 ```
 
 ## Releases
 
-Versions will be cut by CI from the commit types, as in the other Snodra repositories; nobody pushes a
-tag. The workflows come with the add-on's runtime.
+Versions are cut by CI from the commit types. Nobody pushes a tag. When the checks pass on a push to
+`main`, the subjects since the last `v*` tag decide (none yet: the first release is `0.1.0`). Any
+`feat` is the next minor. Otherwise any `fix` or `perf` is the next patch. Anything else (`docs`,
+`test`, `chore`, `ci`, `refactor`, `build`, `style`) releases nothing.
+
+Before anything is tagged, CI builds the new version as the release will: every binary target and
+the amd64 image. Then it commits `release: X.Y.Z` (the version in `Cargo.toml`, `Cargo.lock` and this
+README) and tags `vX.Y.Z`. The release workflow builds the binaries again from the tag. Once all of
+them are built, it pushes the image `snodra/snodra-catalog:X.Y.Z` and checks that the image reports
+that version. The GitHub release comes last, with the binaries attached. Pull before you push: `main`
+then carries that commit.
+
+- The image needs the repository secrets `DOCKERHUB_USERNAME` and `DOCKERHUB_TOKEN`. Without them the
+  release skips the image with a notice and still publishes the binaries; once they are set, run the
+  `release` workflow by hand with the tag to push its image.
+- Below 1.0.0, any `type!:` subject and any line starting `BREAKING CHANGE:` count as a minor, never
+  a major. 1.0.0 is declared by hand.
+- Only tags shaped `vN.N.N` count. The highest one reachable from `main` is the last release.
+- `scripts/next-version.sh` holds the rule. `for t in scripts/*.test.sh; do sh "$t"; done` tests it.
+
+If a release fails halfway (the tag exists, some artifacts do not), use **Re-run failed jobs** on that
+run, or run the `release` workflow by hand with the existing tag. Both repeat only what is safe to
+repeat.
 
 ## License
 
