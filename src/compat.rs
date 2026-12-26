@@ -1,0 +1,1186 @@
+//! The compatibility checker: whether every document one JSON Schema accepts is read by another
+//! ([`can_read`]), and whether a new document version keeps the policy of its type against the
+//! recorded versions of its line ([`check_line`]).
+//!
+//! The checker compares the subset of JSON Schema the official libraries generate: `type` (a name
+//! or a list), `properties`, `required`, `additionalProperties` (a boolean or a schema), `items`,
+//! `enum`, `uniqueItems`, `contentEncoding`, and `anyOf`/`oneOf` (each branch; `anyOf [X, null]`
+//! is the libraries' optional value). `title`, `description`, `$schema`, `format`, `default` and
+//! `examples` are ignored. Any other keyword answers [`Outcome::CannotProve`], naming it: the
+//! checker never calls compatible what it cannot compare.
+//!
+//! A writer is taken to write only the properties it declares (the libraries never write others),
+//! unless its `additionalProperties` is a schema (a map), whose values are then compared too.
+
+use std::fmt;
+use std::str::FromStr;
+
+use serde_json::{Map, Value};
+
+/// A compatibility policy, without its transitive flag ([`PolicySpec`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Policy {
+    Backward,
+    Forward,
+    Full,
+    None,
+}
+
+/// A type's policy as written in settings and on the wire: `BACKWARD`, `BACKWARD_TRANSITIVE`,
+/// `FORWARD`, `FORWARD_TRANSITIVE`, `FULL`, `FULL_TRANSITIVE` or `NONE`. A transitive policy
+/// compares a new version with every lower one of its line, the others with the highest lower one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct PolicySpec {
+    pub policy: Policy,
+    pub transitive: bool,
+}
+
+/// A policy name that is not one of the seven.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsePolicyError(String);
+
+impl fmt::Display for ParsePolicyError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "unknown compatibility policy {:?}: expected BACKWARD, BACKWARD_TRANSITIVE, FORWARD, \
+             FORWARD_TRANSITIVE, FULL, FULL_TRANSITIVE or NONE",
+            self.0
+        )
+    }
+}
+
+impl std::error::Error for ParsePolicyError {}
+
+impl FromStr for PolicySpec {
+    type Err = ParsePolicyError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        let (name, transitive) = match s.strip_suffix("_TRANSITIVE") {
+            Some(name) => (name, true),
+            None => (s, false),
+        };
+        let policy = match name {
+            "BACKWARD" => Policy::Backward,
+            "FORWARD" => Policy::Forward,
+            "FULL" => Policy::Full,
+            // NONE compares nothing, so it has no transitive form.
+            "NONE" if !transitive => Policy::None,
+            _ => return Err(ParsePolicyError(s.to_owned())),
+        };
+        Ok(PolicySpec { policy, transitive })
+    }
+}
+
+impl fmt::Display for PolicySpec {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let name = match self.policy {
+            Policy::Backward => "BACKWARD",
+            Policy::Forward => "FORWARD",
+            Policy::Full => "FULL",
+            Policy::None => return f.write_str("NONE"),
+        };
+        f.write_str(name)?;
+        if self.transitive {
+            f.write_str("_TRANSITIVE")?;
+        }
+        Ok(())
+    }
+}
+
+/// Which side reads in one comparison: the new document reads what the old one accepted, or the
+/// old one reads what the new one accepts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Direction {
+    NewReadsOld,
+    OldReadsNew,
+}
+
+/// The document a version line holds: a command's or query's payload (read by the handler), its
+/// response (read by the caller), or an event's payload (read by the consumers, like a payload).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Role {
+    Payload,
+    Response,
+    Event,
+}
+
+/// The answer of a comparison. The reasons are short and name the JSON path, for example
+/// `/properties/total: required by the reader, absent from the writer`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Outcome {
+    Compatible,
+    Incompatible(Vec<String>),
+    CannotProve(Vec<String>),
+}
+
+/// The comparisons a policy asks of a document of a role. The reader of a payload is the new
+/// handler and the reader of a response is the old caller, so a response gets the reverse check
+/// of a payload:
+///
+/// | policy | payload, event | response |
+/// |---|---|---|
+/// | `BACKWARD` | new reads old | old reads new |
+/// | `FORWARD` | old reads new | new reads old |
+/// | `FULL` | both | both |
+/// | `NONE` | none | none |
+pub fn directions(policy: Policy, role: Role) -> &'static [Direction] {
+    use Direction::{NewReadsOld, OldReadsNew};
+    let reversed = role == Role::Response;
+    match (policy, reversed) {
+        (Policy::Backward, false) | (Policy::Forward, true) => &[NewReadsOld],
+        (Policy::Backward, true) | (Policy::Forward, false) => &[OldReadsNew],
+        (Policy::Full, _) => &[NewReadsOld, OldReadsNew],
+        (Policy::None, _) => &[],
+    }
+}
+
+/// Checks a new document version against the recorded lower versions of its line, `older`
+/// ordered oldest first: the last one only, or every one under a transitive policy. With two
+/// directions (`FULL`) each reason starts with its direction (`new reads old: …`); against
+/// several older versions, with the version's position in `older` (`older #1: …`, 1 the oldest).
+pub fn check_line(policy: PolicySpec, role: Role, new: &Value, older: &[&Value]) -> Outcome {
+    let dirs = directions(policy.policy, role);
+    let targets: Vec<(usize, &Value)> = if policy.transitive {
+        older.iter().copied().enumerate().collect()
+    } else {
+        older
+            .iter()
+            .copied()
+            .enumerate()
+            .next_back()
+            .into_iter()
+            .collect()
+    };
+    let mut acc = Acc::default();
+    for &(index, old) in &targets {
+        for &dir in dirs {
+            let outcome = match dir {
+                Direction::NewReadsOld => can_read(new, old),
+                Direction::OldReadsNew => can_read(old, new),
+            };
+            let mut prefix = String::new();
+            if targets.len() > 1 {
+                prefix.push_str(&format!("older #{}: ", index + 1));
+            }
+            if dirs.len() > 1 {
+                prefix.push_str(match dir {
+                    Direction::NewReadsOld => "new reads old: ",
+                    Direction::OldReadsNew => "old reads new: ",
+                });
+            }
+            let prefixed =
+                |reasons: Vec<String>| reasons.into_iter().map(|r| format!("{prefix}{r}"));
+            match outcome {
+                Outcome::Compatible => {}
+                Outcome::Incompatible(reasons) => acc.incompatible.extend(prefixed(reasons)),
+                Outcome::CannotProve(reasons) => acc.unproven.extend(prefixed(reasons)),
+            }
+        }
+    }
+    acc.outcome()
+}
+
+/// Whether every document `written` accepts is accepted by `reader`.
+pub fn can_read(reader: &Value, written: &Value) -> Outcome {
+    let mut acc = Acc::default();
+    read(reader, written, "", &mut acc);
+    acc.outcome()
+}
+
+/// The reasons found so far: a definite incompatibility wins over what could not be proved.
+#[derive(Default)]
+struct Acc {
+    incompatible: Vec<String>,
+    unproven: Vec<String>,
+}
+
+impl Acc {
+    fn is_clean(&self) -> bool {
+        self.incompatible.is_empty() && self.unproven.is_empty()
+    }
+
+    fn outcome(self) -> Outcome {
+        if !self.incompatible.is_empty() {
+            Outcome::Incompatible(dedup(self.incompatible))
+        } else if !self.unproven.is_empty() {
+            Outcome::CannotProve(dedup(self.unproven))
+        } else {
+            Outcome::Compatible
+        }
+    }
+
+    fn refuse(&mut self, path: &str, why: impl fmt::Display) {
+        self.incompatible.push(format!("{}: {why}", show(path)));
+    }
+
+    fn unproven(&mut self, path: &str, why: impl fmt::Display) {
+        self.unproven.push(format!("{}: {why}", show(path)));
+    }
+}
+
+fn dedup(reasons: Vec<String>) -> Vec<String> {
+    let mut seen = std::collections::HashSet::new();
+    reasons
+        .into_iter()
+        .filter(|r| seen.insert(r.clone()))
+        .collect()
+}
+
+fn show(path: &str) -> &str {
+    if path.is_empty() { "/" } else { path }
+}
+
+/// A JSON pointer segment (`~` and `/` escaped).
+fn segment(name: &str) -> String {
+    name.replace('~', "~0").replace('/', "~1")
+}
+
+const IGNORED: &[&str] = &[
+    "title",
+    "description",
+    "$schema",
+    "format",
+    "default",
+    "examples",
+];
+const STRUCTURAL: &[&str] = &[
+    "type",
+    "properties",
+    "required",
+    "additionalProperties",
+    "items",
+    "enum",
+    "uniqueItems",
+    "contentEncoding",
+];
+const UNIONS: &[&str] = &["anyOf", "oneOf"];
+
+/// A schema as the checker sees it.
+enum Shape<'a> {
+    /// Accepts every document (`true`, or nothing but annotations).
+    Any,
+    /// Accepts no document (`false`).
+    Never,
+    /// `anyOf` or `oneOf` (`one`) branches.
+    Union {
+        branches: &'a [Value],
+        one: bool,
+    },
+    Node(Node<'a>),
+    /// Reasons it cannot be compared.
+    Unsupported(Vec<String>),
+}
+
+fn classify<'a>(schema: &'a Value, path: &str) -> Shape<'a> {
+    let map = match schema {
+        Value::Bool(true) => return Shape::Any,
+        Value::Bool(false) => return Shape::Never,
+        Value::Object(map) => map,
+        _ => {
+            return Shape::Unsupported(vec![format!(
+                "{}: a schema must be an object or a boolean",
+                show(path)
+            )]);
+        }
+    };
+    let unknown: Vec<String> = map
+        .keys()
+        .filter(|k| {
+            let k = k.as_str();
+            !IGNORED.contains(&k) && !STRUCTURAL.contains(&k) && !UNIONS.contains(&k)
+        })
+        .map(|k| format!("{}: `{k}` is not supported", show(path)))
+        .collect();
+    if !unknown.is_empty() {
+        return Shape::Unsupported(unknown);
+    }
+    let unions: Vec<&str> = UNIONS
+        .iter()
+        .copied()
+        .filter(|k| map.contains_key(*k))
+        .collect();
+    if let Some(&keyword) = unions.first() {
+        if unions.len() > 1 || STRUCTURAL.iter().any(|k| map.contains_key(*k)) {
+            return Shape::Unsupported(vec![format!(
+                "{}: `{keyword}` beside other keywords is not supported",
+                show(path)
+            )]);
+        }
+        return match map[keyword].as_array() {
+            Some(branches) if !branches.is_empty() => Shape::Union {
+                branches,
+                one: keyword == "oneOf",
+            },
+            _ => Shape::Unsupported(vec![format!(
+                "{}: `{keyword}` must be a non-empty list",
+                show(path)
+            )]),
+        };
+    }
+    if !STRUCTURAL.iter().any(|k| map.contains_key(*k)) {
+        return Shape::Any;
+    }
+    match Node::parse(map, path) {
+        Ok(node) => Shape::Node(node),
+        Err(reasons) => Shape::Unsupported(reasons),
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Type {
+    Null,
+    Boolean,
+    Integer,
+    Number,
+    String,
+    Array,
+    Object,
+}
+
+impl Type {
+    /// Every document, by type: a number covers the integers.
+    const EVERY: [Type; 6] = [
+        Type::Null,
+        Type::Boolean,
+        Type::Number,
+        Type::String,
+        Type::Array,
+        Type::Object,
+    ];
+
+    fn parse(name: &str) -> Option<Type> {
+        Some(match name {
+            "null" => Type::Null,
+            "boolean" => Type::Boolean,
+            "integer" => Type::Integer,
+            "number" => Type::Number,
+            "string" => Type::String,
+            "array" => Type::Array,
+            "object" => Type::Object,
+            _ => return None,
+        })
+    }
+
+    fn of(value: &Value) -> Type {
+        match value {
+            Value::Null => Type::Null,
+            Value::Bool(_) => Type::Boolean,
+            Value::Number(n) if n.is_i64() || n.is_u64() => Type::Integer,
+            Value::Number(n) if n.as_f64().is_some_and(|f| f.fract() == 0.0) => Type::Integer,
+            Value::Number(_) => Type::Number,
+            Value::String(_) => Type::String,
+            Value::Array(_) => Type::Array,
+            Value::Object(_) => Type::Object,
+        }
+    }
+
+    /// Whether a document of type `other` is a document of this type.
+    fn covers(self, other: Type) -> bool {
+        self == other || (self == Type::Number && other == Type::Integer)
+    }
+}
+
+impl fmt::Display for Type {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Type::Null => "null",
+            Type::Boolean => "boolean",
+            Type::Integer => "integer",
+            Type::Number => "number",
+            Type::String => "string",
+            Type::Array => "array",
+            Type::Object => "object",
+        })
+    }
+}
+
+/// A schema object of the supported keywords.
+struct Node<'a> {
+    types: Option<Vec<Type>>,
+    values: Option<&'a [Value]>,
+    properties: Option<&'a Map<String, Value>>,
+    required: Vec<&'a str>,
+    additional: Option<&'a Value>,
+    items: Option<&'a Value>,
+    unique: bool,
+    encoding: Option<&'a str>,
+}
+
+impl<'a> Node<'a> {
+    fn parse(map: &'a Map<String, Value>, path: &str) -> Result<Node<'a>, Vec<String>> {
+        let mut errors = Vec::new();
+        let mut malformed = |keyword: &str| {
+            errors.push(format!("{}: `{keyword}` is malformed", show(path)));
+        };
+        let types = match map.get("type") {
+            None => None,
+            Some(Value::String(name)) => Type::parse(name).map(|t| vec![t]),
+            Some(Value::Array(names)) => names
+                .iter()
+                .map(|n| n.as_str().and_then(Type::parse))
+                .collect::<Option<Vec<_>>>(),
+            Some(_) => None,
+        };
+        if map.contains_key("type") && types.is_none() {
+            malformed("type");
+        }
+        let values = map.get("enum").and_then(Value::as_array).map(Vec::as_slice);
+        if map.contains_key("enum") && values.is_none() {
+            malformed("enum");
+        }
+        let properties = map.get("properties").and_then(Value::as_object);
+        if map.contains_key("properties") && properties.is_none() {
+            malformed("properties");
+        }
+        let required = match map.get("required") {
+            None => Some(Vec::new()),
+            Some(Value::Array(names)) => names.iter().map(Value::as_str).collect(),
+            Some(_) => None,
+        };
+        if required.is_none() {
+            malformed("required");
+        }
+        let additional = map.get("additionalProperties");
+        if additional.is_some_and(|a| !a.is_boolean() && !a.is_object()) {
+            malformed("additionalProperties");
+        }
+        let items = map.get("items");
+        if items.is_some_and(|i| !i.is_boolean() && !i.is_object()) {
+            malformed("items");
+        }
+        let unique = match map.get("uniqueItems") {
+            None => Some(false),
+            Some(v) => v.as_bool(),
+        };
+        if unique.is_none() {
+            malformed("uniqueItems");
+        }
+        let encoding = map.get("contentEncoding").and_then(Value::as_str);
+        if map.contains_key("contentEncoding") && encoding.is_none() {
+            malformed("contentEncoding");
+        }
+        if !errors.is_empty() {
+            return Err(errors);
+        }
+        Ok(Node {
+            types,
+            values,
+            properties,
+            required: required.unwrap_or_default(),
+            additional,
+            items,
+            unique: unique.unwrap_or_default(),
+            encoding,
+        })
+    }
+
+    /// A writer that is `true` or only annotations: any document, no declared property.
+    fn any() -> Node<'static> {
+        Node {
+            types: None,
+            values: None,
+            properties: None,
+            required: Vec::new(),
+            additional: None,
+            items: None,
+            unique: false,
+            encoding: None,
+        }
+    }
+
+    /// The types a writer writes (narrowed by its `enum`).
+    fn written_types(&self) -> Vec<Type> {
+        let declared: Vec<Type> = match (&self.types, self.values) {
+            (Some(types), _) => types.clone(),
+            (None, Some(values)) => values.iter().map(Type::of).collect(),
+            (None, None) => Type::EVERY.to_vec(),
+        };
+        let mut types: Vec<Type> = Vec::new();
+        for t in declared {
+            if !types.contains(&t) {
+                types.push(t);
+            }
+        }
+        if let Some(values) = self.values {
+            types.retain(|&t| values.iter().any(|v| t.covers(Type::of(v))));
+        }
+        types
+    }
+
+    fn accepts(&self, t: Type) -> bool {
+        self.types
+            .as_ref()
+            .is_none_or(|types| types.iter().any(|r| r.covers(t)))
+    }
+
+    fn property(&self, name: &str) -> Option<&'a Value> {
+        self.properties.and_then(|p| p.get(name))
+    }
+}
+
+fn read(reader: &Value, written: &Value, path: &str, acc: &mut Acc) {
+    let reader_shape = classify(reader, path);
+    if matches!(reader_shape, Shape::Any) {
+        return;
+    }
+    let writer = match classify(written, path) {
+        Shape::Never => return,
+        Shape::Unsupported(reasons) => {
+            acc.unproven.extend(reasons);
+            return;
+        }
+        // A writer of either branch: the reader reads each.
+        Shape::Union { branches, .. } => {
+            for branch in branches {
+                read(reader, branch, path, acc);
+            }
+            return;
+        }
+        Shape::Any => Node::any(),
+        Shape::Node(node) => node,
+    };
+    match reader_shape {
+        Shape::Any => {}
+        Shape::Unsupported(reasons) => acc.unproven.extend(reasons),
+        Shape::Never => acc.refuse(path, "the reader accepts nothing"),
+        Shape::Node(r) => {
+            for t in writer.written_types() {
+                read_typed(&r, &writer, t, path, acc);
+            }
+        }
+        Shape::Union { branches, one } => read_union(branches, one, &writer, path, acc),
+    }
+}
+
+/// The reader's union branches, nested unions flattened.
+fn flatten<'a>(branches: &'a [Value], path: &str, out: &mut Vec<Shape<'a>>) {
+    for branch in branches {
+        match classify(branch, path) {
+            Shape::Union { branches, .. } => flatten(branches, path, out),
+            shape => out.push(shape),
+        }
+    }
+}
+
+fn read_union(branches: &[Value], one: bool, writer: &Node<'_>, path: &str, acc: &mut Acc) {
+    let mut shapes = Vec::new();
+    flatten(branches, path, &mut shapes);
+    if one && shapes.len() > 1 && !disjoint(&shapes) {
+        acc.unproven(path, "`oneOf` branches that may overlap are not supported");
+        return;
+    }
+    for t in writer.written_types() {
+        let mut unproven = None;
+        let mut typed = Vec::new();
+        let mut read_by_one = false;
+        for shape in &shapes {
+            let mut trial = Acc::default();
+            match shape {
+                Shape::Any => {
+                    read_by_one = true;
+                    break;
+                }
+                Shape::Never => continue,
+                Shape::Unsupported(reasons) => trial.unproven.extend(reasons.iter().cloned()),
+                Shape::Node(r) if r.accepts(t) => {
+                    read_typed(r, writer, t, path, &mut trial);
+                    typed.push(trial.incompatible.clone());
+                }
+                Shape::Node(_) => continue,
+                Shape::Union { .. } => unreachable!("flattened"),
+            }
+            if trial.is_clean() {
+                read_by_one = true;
+                break;
+            }
+            if trial.incompatible.is_empty() && unproven.is_none() {
+                unproven = Some(trial.unproven);
+            }
+        }
+        if read_by_one {
+            continue;
+        }
+        match (unproven, typed.len()) {
+            (Some(reasons), _) => acc.unproven.extend(reasons),
+            (None, 1) => acc.incompatible.extend(typed.remove(0)),
+            (None, _) => acc.refuse(path, format!("the reader does not accept {t}")),
+        }
+    }
+}
+
+/// Whether no document can match two of the branches (each branch has a type, none shared).
+fn disjoint(shapes: &[Shape<'_>]) -> bool {
+    let mut seen: Vec<Type> = Vec::new();
+    for shape in shapes {
+        let Shape::Node(node) = shape else {
+            return false;
+        };
+        let Some(types) = node.types.as_ref() else {
+            return false;
+        };
+        for &t in types {
+            if seen.iter().any(|&s| s.covers(t) || t.covers(s)) {
+                return false;
+            }
+        }
+        seen.extend(types.iter().copied());
+    }
+    true
+}
+
+/// The reader `r` reads the documents of type `t` the writer `w` writes.
+fn read_typed(r: &Node<'_>, w: &Node<'_>, t: Type, path: &str, acc: &mut Acc) {
+    if !r.accepts(t) {
+        acc.refuse(path, format!("the reader does not accept {t}"));
+        return;
+    }
+    if let Some(allowed) = r.values {
+        match w.values {
+            None => acc.refuse(
+                path,
+                format!("the reader's enum limits the values, the writer's {t} is not limited"),
+            ),
+            Some(values) => {
+                for value in values.iter().filter(|v| t.covers(Type::of(v))) {
+                    if !allowed.contains(value) {
+                        acc.refuse(path, format!("the reader's enum does not hold {value}"));
+                    }
+                }
+            }
+        }
+    }
+    match t {
+        Type::String => {
+            if let Some(expected) = r.encoding
+                && w.encoding != Some(expected)
+            {
+                acc.refuse(
+                    path,
+                    format!(
+                        "the reader expects contentEncoding {expected}, the writer gives {}",
+                        w.encoding.unwrap_or("none")
+                    ),
+                );
+            }
+        }
+        Type::Array => {
+            if r.unique && !w.unique {
+                acc.refuse(
+                    path,
+                    "the reader requires unique items, the writer does not",
+                );
+            }
+            let items = format!("{path}/items");
+            read(
+                r.items.unwrap_or(&Value::Bool(true)),
+                w.items.unwrap_or(&Value::Bool(true)),
+                &items,
+                acc,
+            );
+        }
+        Type::Object => read_object(r, w, path, acc),
+        Type::Null | Type::Boolean | Type::Integer | Type::Number => {}
+    }
+}
+
+fn read_object(r: &Node<'_>, w: &Node<'_>, path: &str, acc: &mut Acc) {
+    let at = |name: &str| format!("{path}/properties/{}", segment(name));
+    for &name in &r.required {
+        if w.required.contains(&name) {
+            continue;
+        }
+        let why = if w.property(name).is_some() {
+            "required by the reader, optional in the writer"
+        } else {
+            "required by the reader, absent from the writer"
+        };
+        acc.refuse(&at(name), why);
+    }
+    let refused = Value::Bool(false);
+    let open = Value::Bool(true);
+    let reader_rest = r.additional.unwrap_or(&open);
+    for (name, written) in w.properties.into_iter().flatten() {
+        match r.property(name) {
+            Some(reader) => read(reader, written, &at(name), acc),
+            None if *reader_rest == refused => {
+                acc.refuse(&at(name), "written by the writer, refused by the reader");
+            }
+            None => read(reader_rest, written, &at(name), acc),
+        }
+    }
+    // Undeclared properties: only a writer whose additionalProperties is a schema (a map) writes them.
+    let Some(rest @ Value::Object(_)) = w.additional else {
+        return;
+    };
+    for (name, reader) in r.properties.into_iter().flatten() {
+        if w.property(name).is_none() {
+            read(reader, rest, &at(name), acc);
+        }
+    }
+    let rest_path = format!("{path}/additionalProperties");
+    if *reader_rest == refused {
+        acc.refuse(&rest_path, "written by the writer, refused by the reader");
+    } else {
+        read(reader_rest, rest, &rest_path, acc);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::{Value, json};
+
+    use super::*;
+
+    fn spec(s: &str) -> PolicySpec {
+        s.parse().unwrap()
+    }
+
+    fn reasons(outcome: &Outcome) -> &[String] {
+        match outcome {
+            Outcome::Compatible => &[],
+            Outcome::Incompatible(r) | Outcome::CannotProve(r) => r,
+        }
+    }
+
+    fn assert_incompatible(outcome: &Outcome, needle: &str) {
+        assert!(
+            matches!(outcome, Outcome::Incompatible(_)),
+            "expected incompatible, got {outcome:?}"
+        );
+        assert!(
+            reasons(outcome).iter().any(|r| r.contains(needle)),
+            "no reason names {needle:?}: {outcome:?}"
+        );
+    }
+
+    fn order(extra: Value, required: &[&str]) -> Value {
+        let mut properties = json!({"id": {"type": "string"}});
+        for (k, v) in extra.as_object().unwrap() {
+            properties[k] = v.clone();
+        }
+        json!({
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "title": "orders.PlaceOrder",
+            "type": "object",
+            "properties": properties,
+            "required": required,
+        })
+    }
+
+    #[test]
+    fn policies_parse_and_display() {
+        for s in [
+            "BACKWARD",
+            "BACKWARD_TRANSITIVE",
+            "FORWARD",
+            "FORWARD_TRANSITIVE",
+            "FULL",
+            "FULL_TRANSITIVE",
+            "NONE",
+        ] {
+            assert_eq!(spec(s).to_string(), s);
+        }
+        assert_eq!(
+            spec("FULL_TRANSITIVE"),
+            PolicySpec {
+                policy: Policy::Full,
+                transitive: true
+            }
+        );
+        assert!("NONE_TRANSITIVE".parse::<PolicySpec>().is_err());
+        assert!("backward".parse::<PolicySpec>().is_err());
+        assert!("".parse::<PolicySpec>().is_err());
+    }
+
+    #[test]
+    fn adding_an_optional_property_is_backward_compatible() {
+        let old = order(json!({}), &["id"]);
+        let new = order(
+            json!({"note": {"anyOf": [{"type": "string"}, {"type": "null"}]}}),
+            &["id"],
+        );
+        assert_eq!(
+            check_line(spec("BACKWARD"), Role::Payload, &new, &[&old]),
+            Outcome::Compatible
+        );
+        assert_eq!(
+            check_line(spec("BACKWARD"), Role::Event, &new, &[&old]),
+            Outcome::Compatible
+        );
+    }
+
+    #[test]
+    fn adding_a_required_property_is_not_backward_compatible() {
+        let old = order(json!({}), &["id"]);
+        let new = order(json!({"total": {"type": "number"}}), &["id", "total"]);
+        let outcome = check_line(spec("BACKWARD"), Role::Payload, &new, &[&old]);
+        assert_incompatible(
+            &outcome,
+            "/properties/total: required by the reader, absent from the writer",
+        );
+    }
+
+    #[test]
+    fn removing_a_property_is_forward_incompatible_when_additional_properties_false() {
+        // The reader that refuses unknown properties is the one that lost `note`. Under FORWARD
+        // that reader is the new one for a response (the old handler writes `note`, the new
+        // caller reads it), and the old one for a payload (`note` required, never written again).
+        let mut old = order(json!({"note": {"type": "string"}}), &["id", "note"]);
+        let mut new = order(json!({}), &["id"]);
+        old["additionalProperties"] = json!(false);
+        new["additionalProperties"] = json!(false);
+
+        let response = check_line(spec("FORWARD"), Role::Response, &new, &[&old]);
+        assert_incompatible(
+            &response,
+            "/properties/note: written by the writer, refused by the reader",
+        );
+        let payload = check_line(spec("FORWARD"), Role::Payload, &new, &[&old]);
+        assert_incompatible(
+            &payload,
+            "/properties/note: required by the reader, absent from the writer",
+        );
+
+        // An open reader ignores the property it no longer knows.
+        let open = order(json!({}), &["id"]);
+        assert_eq!(
+            check_line(spec("FORWARD"), Role::Response, &open, &[&old]),
+            Outcome::Compatible
+        );
+    }
+
+    #[test]
+    fn narrowing_a_type_is_incompatible() {
+        let old = order(
+            json!({"note": {"type": ["string", "null"]}}),
+            &["id", "note"],
+        );
+        let new = order(json!({"note": {"type": "string"}}), &["id", "note"]);
+        let outcome = check_line(spec("BACKWARD"), Role::Payload, &new, &[&old]);
+        assert_incompatible(
+            &outcome,
+            "/properties/note: the reader does not accept null",
+        );
+        // Widening is the other way round.
+        assert_eq!(
+            check_line(spec("BACKWARD"), Role::Payload, &old, &[&new]),
+            Outcome::Compatible
+        );
+        // The libraries' `Option` shape reads both.
+        let option = order(
+            json!({"note": {"anyOf": [{"type": "string"}, {"type": "null"}]}}),
+            &["id"],
+        );
+        assert_eq!(can_read(&option, &old), Outcome::Compatible);
+        assert_incompatible(
+            &can_read(&old, &option),
+            "/properties/note: required by the reader, optional in the writer",
+        );
+        // An integer is a number; a number is not an integer.
+        assert_eq!(
+            can_read(&json!({"type": "number"}), &json!({"type": "integer"})),
+            Outcome::Compatible
+        );
+        assert_incompatible(
+            &can_read(&json!({"type": "integer"}), &json!({"type": "number"})),
+            "/: the reader does not accept number",
+        );
+    }
+
+    #[test]
+    fn unions_read_branch_by_branch() {
+        let option = json!({"anyOf": [{"type": "string"}, {"type": "null"}]});
+        assert_incompatible(
+            &can_read(&option, &json!({"type": "integer"})),
+            "/: the reader does not accept integer",
+        );
+        assert_eq!(
+            can_read(&option, &json!({"type": "null"})),
+            Outcome::Compatible
+        );
+        // A union writer: the reader reads every branch.
+        assert_incompatible(
+            &can_read(&json!({"type": "string"}), &option),
+            "/: the reader does not accept null",
+        );
+        // oneOf with branches of distinct types is a union; overlapping ones cannot be proved.
+        let one = json!({"oneOf": [{"type": "string"}, {"type": "integer"}]});
+        assert_eq!(
+            can_read(&one, &json!({"type": "integer"})),
+            Outcome::Compatible
+        );
+        let overlap = json!({"oneOf": [{"type": "number"}, {"type": "integer"}]});
+        assert!(matches!(
+            can_read(&overlap, &json!({"type": "integer"})),
+            Outcome::CannotProve(_)
+        ));
+        // The reason of the only branch that takes the type is kept.
+        let objects = json!({"anyOf": [
+            {"type": "object", "properties": {"a": {"type": "string"}}, "required": ["a"]},
+            {"type": "null"},
+        ]});
+        assert_incompatible(
+            &can_read(&objects, &json!({"type": "object"})),
+            "/properties/a: required by the reader, absent from the writer",
+        );
+    }
+
+    #[test]
+    fn enum_removal_breaks_readers() {
+        let status = |values: Value| {
+            order(
+                json!({"status": {"type": "string", "enum": values}}),
+                &["id", "status"],
+            )
+        };
+        let old = status(json!(["open", "paid", "shipped"]));
+        let new = status(json!(["open", "paid"]));
+        let outcome = check_line(spec("BACKWARD"), Role::Payload, &new, &[&old]);
+        assert_incompatible(
+            &outcome,
+            "/properties/status: the reader's enum does not hold \"shipped\"",
+        );
+        // The old reader still reads the smaller set.
+        assert_eq!(
+            check_line(spec("FORWARD"), Role::Payload, &new, &[&old]),
+            Outcome::Compatible
+        );
+        // A plain string is not limited to the enum.
+        let free = order(json!({"status": {"type": "string"}}), &["id", "status"]);
+        assert_incompatible(&can_read(&new, &free), "/properties/status");
+        assert_eq!(can_read(&free, &new), Outcome::Compatible);
+    }
+
+    #[test]
+    fn nested_objects_and_array_items_are_walked() {
+        let doc = |line_required: Value, email: bool| {
+            let mut customer = json!({
+                "type": "object",
+                "properties": {"name": {"type": "string"}},
+                "required": ["name"],
+            });
+            if email {
+                customer["properties"]["email"] = json!({"type": "string"});
+                customer["required"] = json!(["name", "email"]);
+            }
+            order(
+                json!({
+                    "customer": customer,
+                    "lines": {"type": "array", "items": {
+                        "type": "object",
+                        "properties": {"sku": {"type": "string"}, "qty": {"type": "integer"}},
+                        "required": line_required,
+                    }},
+                }),
+                &["id", "customer", "lines"],
+            )
+        };
+        let old = doc(json!(["sku"]), false);
+        let new = doc(json!(["sku", "qty"]), true);
+        let outcome = check_line(spec("BACKWARD"), Role::Payload, &new, &[&old]);
+        assert_incompatible(
+            &outcome,
+            "/properties/lines/items/properties/qty: required by the reader, optional in the writer",
+        );
+        assert_incompatible(
+            &outcome,
+            "/properties/customer/properties/email: required by the reader, absent from the writer",
+        );
+        assert_eq!(reasons(&outcome).len(), 2, "{outcome:?}");
+
+        // Maps: the values are walked too.
+        let map = |value: &str| json!({"type": "object", "additionalProperties": {"type": value}});
+        assert_eq!(
+            can_read(&map("number"), &map("integer")),
+            Outcome::Compatible
+        );
+        assert_incompatible(
+            &can_read(&map("integer"), &map("string")),
+            "/additionalProperties",
+        );
+    }
+
+    #[test]
+    fn response_role_reverses_direction() {
+        let old = order(json!({"total": {"type": "number"}}), &["id", "total"]);
+        let added = order(
+            json!({"total": {"type": "number"}, "currency": {"type": "string"}}),
+            &["id", "total", "currency"],
+        );
+        let removed = order(json!({}), &["id"]);
+        // A response gains a required property: the old caller reads it without knowing it.
+        assert_eq!(
+            check_line(spec("BACKWARD"), Role::Response, &added, &[&old]),
+            Outcome::Compatible
+        );
+        assert!(matches!(
+            check_line(spec("BACKWARD"), Role::Payload, &added, &[&old]),
+            Outcome::Incompatible(_)
+        ));
+        // A response loses a property the old caller requires.
+        assert_incompatible(
+            &check_line(spec("BACKWARD"), Role::Response, &removed, &[&old]),
+            "/properties/total: required by the reader, absent from the writer",
+        );
+        assert_eq!(
+            check_line(spec("BACKWARD"), Role::Payload, &removed, &[&old]),
+            Outcome::Compatible
+        );
+        // FORWARD swaps both.
+        assert!(matches!(
+            check_line(spec("FORWARD"), Role::Response, &added, &[&old]),
+            Outcome::Incompatible(_)
+        ));
+        assert_eq!(
+            check_line(spec("FORWARD"), Role::Response, &removed, &[&old]),
+            Outcome::Compatible
+        );
+        assert_eq!(
+            directions(Policy::Backward, Role::Payload),
+            &[Direction::NewReadsOld]
+        );
+        assert_eq!(
+            directions(Policy::Backward, Role::Event),
+            &[Direction::NewReadsOld]
+        );
+        assert_eq!(
+            directions(Policy::Backward, Role::Response),
+            &[Direction::OldReadsNew]
+        );
+        assert_eq!(
+            directions(Policy::Forward, Role::Payload),
+            &[Direction::OldReadsNew]
+        );
+        assert_eq!(
+            directions(Policy::Forward, Role::Response),
+            &[Direction::NewReadsOld]
+        );
+        assert_eq!(directions(Policy::None, Role::Payload), &[] as &[Direction]);
+    }
+
+    #[test]
+    fn full_checks_both_ways() {
+        let old = order(
+            json!({"status": {"type": "string", "enum": ["open", "paid"]}}),
+            &["id"],
+        );
+        let optional = order(
+            json!({"status": {"type": "string", "enum": ["open", "paid"]}, "note": {"type": "string"}}),
+            &["id"],
+        );
+        let required = order(
+            json!({"status": {"type": "string", "enum": ["open", "paid"]}, "total": {"type": "number"}}),
+            &["id", "total"],
+        );
+        let more = order(
+            json!({"status": {"type": "string", "enum": ["open", "paid", "void"]}}),
+            &["id"],
+        );
+        let full = spec("FULL");
+        assert_eq!(
+            check_line(full, Role::Payload, &optional, &[&old]),
+            Outcome::Compatible
+        );
+        // Backward fails: the new reader requires `total`.
+        assert_incompatible(
+            &check_line(full, Role::Payload, &required, &[&old]),
+            "new reads old: /properties/total",
+        );
+        // Forward fails: the old reader does not know `void`.
+        assert_eq!(
+            check_line(spec("BACKWARD"), Role::Payload, &more, &[&old]),
+            Outcome::Compatible
+        );
+        assert_incompatible(
+            &check_line(full, Role::Payload, &more, &[&old]),
+            "old reads new: /properties/status",
+        );
+        assert_incompatible(
+            &check_line(full, Role::Response, &more, &[&old]),
+            "\"void\"",
+        );
+        assert_eq!(directions(Policy::Full, Role::Response).len(), 2);
+    }
+
+    #[test]
+    fn none_is_always_compatible() {
+        let old = order(json!({"total": {"type": "number"}}), &["id", "total"]);
+        let new = json!({"type": "string", "allOf": [{"$ref": "#/x"}]});
+        for role in [Role::Payload, Role::Response, Role::Event] {
+            assert_eq!(
+                check_line(spec("NONE"), role, &new, &[&old]),
+                Outcome::Compatible
+            );
+        }
+    }
+
+    #[test]
+    fn transitive_checks_every_older_version() {
+        let v1 = order(json!({"kind": {"type": "integer"}}), &["id", "kind"]);
+        let v2 = order(json!({}), &["id"]);
+        let v3 = order(json!({"kind": {"type": "string"}}), &["id"]);
+        // The highest lower version only: v2 writes no `kind`.
+        assert_eq!(
+            check_line(spec("BACKWARD"), Role::Payload, &v3, &[&v1, &v2]),
+            Outcome::Compatible
+        );
+        // Every lower one: v1 wrote `kind` as an integer.
+        assert_incompatible(
+            &check_line(spec("BACKWARD_TRANSITIVE"), Role::Payload, &v3, &[&v1, &v2]),
+            "/properties/kind: the reader does not accept integer",
+        );
+        assert_eq!(
+            check_line(spec("BACKWARD_TRANSITIVE"), Role::Payload, &v3, &[]),
+            Outcome::Compatible
+        );
+    }
+
+    #[test]
+    fn unsupported_keywords_cannot_prove() {
+        let plain = order(json!({}), &["id"]);
+        let cases = [
+            ("$ref", json!({"$ref": "#/$defs/Order"})),
+            ("allOf", json!({"allOf": [{"type": "object"}]})),
+            (
+                "patternProperties",
+                json!({"type": "object", "patternProperties": {"^x-": {"type": "string"}}}),
+            ),
+            (
+                "if",
+                json!({"type": "object", "if": {"required": ["id"]}, "then": {}}),
+            ),
+        ];
+        for (keyword, schema) in cases {
+            for outcome in [
+                can_read(&schema, &plain),
+                can_read(&plain, &schema),
+                check_line(spec("FULL"), Role::Payload, &schema, &[&plain]),
+                can_read(
+                    &order(json!({"inner": schema.clone()}), &["id", "inner"]),
+                    &order(json!({"inner": schema.clone()}), &["id", "inner"]),
+                ),
+            ] {
+                assert!(
+                    matches!(outcome, Outcome::CannotProve(_)),
+                    "{keyword}: {outcome:?}"
+                );
+                assert!(
+                    reasons(&outcome)
+                        .iter()
+                        .any(|r| r.contains(&format!("`{keyword}`"))),
+                    "{keyword}: {outcome:?}"
+                );
+            }
+        }
+        // A reader that accepts anything needs no proof about the writer.
+        assert_eq!(
+            can_read(&json!({}), &json!({"$ref": "#/x"})),
+            Outcome::Compatible
+        );
+        assert_eq!(
+            can_read(&json!(true), &json!({"allOf": []})),
+            Outcome::Compatible
+        );
+    }
+}

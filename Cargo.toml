@@ -1,0 +1,20 @@
+[package]
+name = "snodra-catalog"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.99"
+description = "Snodra Server's schema catalogue add-on: contract history, compatibility policies, deprecation, retirement and audit"
+license = "Apache-2.0"
+publish = false
+
+[workspace]
+
+[lib]
+name = "snodra_catalog"
+
+[[bin]]
+name = "snodra-catalog"
+path = "src/main.rs"
+
+[dependencies]
+serde_json = "1"
