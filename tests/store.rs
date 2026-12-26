@@ -979,3 +979,122 @@ async fn bad_requests_are_refused() {
         Err(StoreError::Invalid(_))
     ));
 }
+
+#[tokio::test]
+async fn deprecate_refuses_a_retired_contract() {
+    let db = db().await;
+    let store = store_on(&db, Enforcement::Warn).await;
+    let c = command("orders.PlaceOrder", 1, 1);
+    let deprecate = |retire_at| Deprecate {
+        contract: c.clone(),
+        message: "use v2".into(),
+        retire_at,
+        actor: Some("ops".into()),
+        hub_id: None,
+    };
+    // Explicitly retired, and deprecated with a date that has passed: both are retired.
+    store
+        .retire(Retire {
+            contract: c.clone(),
+            actor: Some("ops".into()),
+            hub_id: None,
+        })
+        .await
+        .unwrap();
+    let err = store.deprecate(deprecate(None)).await.unwrap_err();
+    assert_eq!(
+        err,
+        StoreError::Invalid(format!("{c}: contract is retired; undeprecate it first"))
+    );
+    assert_eq!(
+        store.lifecycle().await.unwrap().entries[0].lifecycle,
+        LifecycleState::Retired,
+        "still retired"
+    );
+    let audited = store.audit(Audit::default()).await.unwrap().entries.len();
+    assert_eq!(audited, 1, "the refusal is not audited");
+
+    store
+        .undeprecate(Undeprecate {
+            contract: c.clone(),
+            actor: Some("ops".into()),
+            hub_id: None,
+        })
+        .await
+        .unwrap();
+    store
+        .deprecate(deprecate(Some(Utc::now() - Duration::minutes(1))))
+        .await
+        .unwrap();
+    assert!(matches!(
+        store.deprecate(deprecate(None)).await,
+        Err(StoreError::Invalid(m)) if m.contains("undeprecate it first")
+    ));
+    // A future date is not retired yet: deprecating again (another message, date) is allowed.
+    let other = command("orders.PlaceOrder", 2, 1);
+    for _ in 0..2 {
+        store
+            .deprecate(Deprecate {
+                contract: other.clone(),
+                ..deprecate(Some(Utc::now() + Duration::days(1)))
+            })
+            .await
+            .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn concurrent_admin_commands_audit_each_others_state() {
+    let db = db().await;
+    let store = store_on(&db, Enforcement::Warn).await;
+    for round in 0..10 {
+        let c = command("orders.PlaceOrder", round + 1, 1);
+        let deprecate = {
+            let (store, c) = (store.clone(), c.clone());
+            tokio::spawn(async move {
+                store
+                    .deprecate(Deprecate {
+                        contract: c,
+                        message: "use v2".into(),
+                        retire_at: None,
+                        actor: Some("alice".into()),
+                        hub_id: None,
+                    })
+                    .await
+            })
+        };
+        let retire = {
+            let (store, c) = (store.clone(), c.clone());
+            tokio::spawn(async move {
+                store
+                    .retire(Retire {
+                        contract: c,
+                        actor: Some("bob".into()),
+                        hub_id: None,
+                    })
+                    .await
+            })
+        };
+        let (d, r) = (deprecate.await.unwrap(), retire.await.unwrap());
+        r.expect("the retirement always succeeds");
+        let entries = store.audit(Audit::default()).await.unwrap().entries;
+        let mine: Vec<&snodra_catalog::messages::AuditEntry> =
+            entries.iter().filter(|e| e.subject == json!(c)).collect();
+        match d {
+            // Deprecated first, then retired: the retirement names the deprecation.
+            Ok(()) => {
+                assert_eq!(mine.len(), 2, "round {round}: {mine:?}");
+                assert_eq!(mine[0].action, "retired");
+                assert_eq!(mine[0].detail["previous"], "deprecated", "round {round}");
+                assert_eq!(mine[1].detail["previous"], "active", "round {round}");
+            }
+            // Retired first: the deprecation saw it and was refused.
+            Err(StoreError::Invalid(m)) => {
+                assert!(m.contains("retired"), "{m}");
+                assert_eq!(mine.len(), 1, "round {round}: {mine:?}");
+                assert_eq!(mine[0].detail["previous"], "active");
+            }
+            Err(e) => panic!("round {round}: {e:?}"),
+        }
+    }
+}

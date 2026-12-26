@@ -65,10 +65,43 @@ fn invalid<T>(message: impl Into<String>) -> Result<T> {
     Err(StoreError::Invalid(message.into()))
 }
 
-/// The canonical form of a JSON document: object keys sorted, no insignificant whitespace (the
-/// hub's form; `serde_json`'s map is ordered by key).
+/// The canonical form of a JSON document, as the hub's: object keys sorted (by their UTF-8 bytes),
+/// array order kept, no insignificant whitespace. Written here rather than left to `serde_json`'s
+/// map order, which a `preserve_order` feature anywhere in the build would change.
 pub fn canonical(value: &Value) -> String {
-    serde_json::to_string(value).expect("a JSON value always serialises")
+    let mut out = String::new();
+    write_canonical(value, &mut out);
+    out
+}
+
+fn write_canonical(value: &Value, out: &mut String) {
+    match value {
+        Value::Object(map) => {
+            let mut entries: Vec<(&String, &Value)> = map.iter().collect();
+            entries.sort_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
+            out.push('{');
+            for (i, (key, child)) in entries.into_iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                out.push_str(&Value::String(key.clone()).to_string());
+                out.push(':');
+                write_canonical(child, out);
+            }
+            out.push('}');
+        }
+        Value::Array(items) => {
+            out.push('[');
+            for (i, child) in items.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                write_canonical(child, out);
+            }
+            out.push(']');
+        }
+        scalar => out.push_str(&scalar.to_string()),
+    }
 }
 
 /// The lowercase hexadecimal SHA-256 of a document's canonical form, as the hub's.
@@ -687,6 +720,7 @@ impl Store {
             .parse::<PolicySpec>()
             .map_err(|e| StoreError::Invalid(e.to_string()))?;
         let mut tx = self.pool.begin().await?;
+        lock(&mut tx, &format!("policy {}", request.type_name)).await?;
         let previous: Option<String> =
             sqlx::query_scalar("SELECT policy FROM catalog_policies WHERE type = $1 FOR UPDATE")
                 .bind(&request.type_name)
@@ -776,8 +810,18 @@ impl Store {
         action: &str,
         mut detail: Value,
     ) -> Result<()> {
-        let now = Utc::now();
         let mut tx = self.pool.begin().await?;
+        // Serialises the admin commands of one contract, row or no row: the second one reads the
+        // first one's state (`FOR UPDATE` alone locks nothing while there is no row yet).
+        lock(
+            &mut tx,
+            &format!(
+                "lifecycle {} {} {} {}",
+                c.type_name, c.kind, c.payload_version, c.response_version
+            ),
+        )
+        .await?;
+        let now = Utc::now();
         let key = (
             c.type_name.as_str(),
             c.kind.as_str(),
@@ -802,6 +846,13 @@ impl Store {
             })
         })
         .transpose()?;
+        let was = previous
+            .as_ref()
+            .map_or(LifecycleState::Active, |p| p.effective(now));
+        if action == "deprecated" && was == LifecycleState::Retired {
+            // The transaction rolls back on drop: nothing written.
+            return invalid(format!("{c}: contract is retired; undeprecate it first"));
+        }
         match to {
             None => {
                 sqlx::query(
@@ -840,11 +891,7 @@ impl Store {
                 .await?;
             }
         }
-        detail["previous"] = json!(
-            previous
-                .map_or(LifecycleState::Active, |p| p.effective(now))
-                .as_str()
-        );
+        detail["previous"] = json!(was.as_str());
         audit(&mut tx, actor, hub_id, action, json!(c), detail).await?;
         tx.commit().await?;
         Ok(())
@@ -871,6 +918,15 @@ fn registered_key(c: &ContractRef, instance: &str) -> String {
         "registered {} {} {} {} {instance}",
         c.type_name, c.kind, c.payload_version, c.response_version
     )
+}
+
+/// A transaction-scoped advisory lock on `key`, released at commit or rollback.
+async fn lock(tx: &mut Transaction<'_, Postgres>, key: &str) -> Result<()> {
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtext($1))")
+        .bind(key)
+        .execute(&mut **tx)
+        .await?;
+    Ok(())
 }
 
 async fn audit(
@@ -970,4 +1026,41 @@ fn doc(r: &Recorded) -> Doc<'_> {
 
 fn short(hash: &str) -> &str {
     &hash[..hash.len().min(12)]
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    /// The same document as the hub's `catalog::tests` cross-check: snodra-server's
+    /// `schema_hash(&canonical_json(INPUT))` gives this hex.
+    const INPUT: &str = r#"{ "type": "object", "required": ["id", "b"],
+        "properties": { "zeta": {"type": "string", "description": "é \" / \u00e9"},
+                        "id": {"type": "integer", "enum": [3, 1, 2]},
+                        "Alpha": {"anyOf": [{"type": "null"}, {"type": "number"}]} },
+        "$schema": "https://json-schema.org/draft/2020-12/schema", "additionalProperties": false }"#;
+    const HUB_CANONICAL: &str = r#"{"$schema":"https://json-schema.org/draft/2020-12/schema","additionalProperties":false,"properties":{"Alpha":{"anyOf":[{"type":"null"},{"type":"number"}]},"id":{"enum":[3,1,2],"type":"integer"},"zeta":{"description":"é \" / é","type":"string"}},"required":["id","b"],"type":"object"}"#;
+    const HUB_HASH: &str = "5f6ca409840efd7e8848e34dbc8c11f14184aaf3cec00fc26505a9b43464356b";
+
+    #[test]
+    fn canonical_form_and_hash_are_the_hubs() {
+        let value: Value = serde_json::from_str(INPUT).unwrap();
+        assert_eq!(canonical(&value), HUB_CANONICAL);
+        assert_eq!(schema_hash(&value), HUB_HASH);
+        // Key order and whitespace do not change it.
+        let reordered = json!({
+            "additionalProperties": false,
+            "type": "object",
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "required": ["id", "b"],
+            "properties": {
+                "Alpha": {"anyOf": [{"type": "null"}, {"type": "number"}]},
+                "id": {"enum": [3, 1, 2], "type": "integer"},
+                "zeta": {"type": "string", "description": "é \" / \u{e9}"},
+            },
+        });
+        assert_eq!(schema_hash(&reordered), HUB_HASH);
+    }
 }
