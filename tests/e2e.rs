@@ -1,5 +1,5 @@
 //! End to end on Docker: a hub container (the hub's image, `SNODRA_SERVER_IMAGE`, named in full,
-//! for example `snodra/snodra-server:0.12.1`; nothing is tagged locally), PostgreSQL 18 in a
+//! for example `snodra/snodra-server:0.12.2`; nothing is tagged locally), PostgreSQL 18 in a
 //! container, the add-on in process on them, and the `snodra-catalog check` binary run against the
 //! hub as a CI step runs it. The hub must be one that calls the add-on: v1 is recorded the way a
 //! deployment records it, by a service registering the contract (the hub checks it and sends
