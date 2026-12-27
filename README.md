@@ -57,7 +57,7 @@ services:
       POSTGRES_PASSWORD: secret
       POSTGRES_DB: catalog
   snodra-catalog:
-    image: snodra/snodra-catalog:0.1.0
+    image: snodra/snodra-catalog:0.1.1
     environment:
       SNODRA_SERVER_ADDRESS: static://snodra-server:7000
       SNODRA_CATALOG_DATABASE_URL: postgres://catalog:secret@catalog-db:5432/catalog
