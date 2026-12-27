@@ -4,7 +4,8 @@
 //! The command connects as service [`CHECK_SERVICE`] on the library's hub client, registers no
 //! handler, and sends one `snodra.catalog.Check` query for one contract. It records nothing. The
 //! hub connection is the library's (`SNODRA_SERVER_ADDRESS`, `SNODRA_SERVER_TOKEN`, TLS, OAuth2
-//! variables); `--hub` and `--token` override the address and the token.
+//! variables); `--hub` and `--token` override the address and the token. Prefer the token
+//! variables: an argument is visible to other processes on the machine.
 //!
 //! A schema file is read as a checked-in override (`schemaOverride: true`, standard JSON Schema:
 //! an object without `additionalProperties` is open) unless `--generated` says the library
@@ -43,7 +44,8 @@ pub const USAGE: &str =
 
   --hub               the hub's gRPC address (host:port, static://host:port, dns:///name:port);
                       default SNODRA_SERVER_ADDRESS
-  --token             the hub token; default SNODRA_SERVER_TOKEN (or SNODRA_SERVER_TOKEN_FILE)
+  --token             the hub token; prefer SNODRA_SERVER_TOKEN or SNODRA_SERVER_TOKEN_FILE (the
+                      default): a command-line argument is visible to other processes
   --type              the message type, for example orders.PlaceOrder
   --kind              command, query or event
   --payload-version   the payload's schema version (at least 1)
@@ -62,8 +64,8 @@ exit 2: usage error, unreadable file, or no answer from the hub or the catalogue
 pub struct CheckArgs {
     /// `--hub`; `None`: the library's `SNODRA_SERVER_ADDRESS`.
     pub hub: Option<String>,
-    /// `--token`; `None`: the library's token settings.
-    pub token: Option<String>,
+    /// `--token`; `None`: the library's token settings. Never printed (`Debug` shows `***`).
+    pub token: Option<SecretString>,
     pub type_name: String,
     pub kind: Kind,
     pub payload_version: u32,
@@ -146,7 +148,7 @@ pub fn parse(args: &[String]) -> Result<CheckArgs, String> {
             ))
     };
     let hub = take("--hub");
-    let token = take("--token");
+    let token = take("--token").map(SecretString::new);
     let type_name = required(take("--type"), "--type")?;
     let kind = required(take("--kind"), "--kind")?;
     let kind = Kind::parse(&kind).ok_or(format!(
@@ -298,7 +300,7 @@ pub async fn run(args: CheckArgs, mut config: Config) -> u8 {
         config.hub_address = hub.clone();
     }
     if let Some(token) = &args.token {
-        config.hub_token = Some(SecretString::new(token.clone()));
+        config.hub_token = Some(token.clone());
         config.hub_token_file = None;
     }
     config.hub_enabled = true;
@@ -412,8 +414,24 @@ mod tests {
         let parsed = parse(&args(&input)).unwrap();
         assert!(parsed.strict);
         assert!(parsed.generated);
-        assert_eq!(parsed.token.as_deref(), Some("s3cret"));
+        assert_eq!(
+            parsed.token.as_ref().map(SecretString::expose),
+            Some("s3cret")
+        );
         assert_eq!(parsed.hub.as_deref(), Some("static://hub:7000"));
+    }
+
+    #[test]
+    fn the_token_never_shows_in_debug() {
+        for input in [
+            format!("{BASE} --token s3cret-token-value"),
+            format!("{BASE} --token=s3cret-token-value"),
+        ] {
+            let parsed = parse(&args(&input)).unwrap();
+            let shown = format!("{parsed:?} {parsed:#?}");
+            assert!(!shown.contains("s3cret-token-value"), "{shown}");
+            assert!(shown.contains("***"), "{shown}");
+        }
     }
 
     #[test]
