@@ -86,8 +86,8 @@ once the repository's Docker Hub secrets are set (see [Releases](#releases)); it
 so the compose file builds the image from the release's tag. Once a version's image is published,
 replace the `build:` with `image: snodra/snodra-catalog:<version>`.
 
-Or the binary from a [release](https://github.com/snodra/snodra-catalog/releases) (Linux, macOS,
-Windows):
+Or the binary from a [release](https://github.com/snodra/snodra-catalog/releases) (Linux and Windows;
+macOS when a macOS runner was free, see [Releases](#releases)):
 
 ```sh
 SNODRA_SERVER_ADDRESS=static://hub:7000 \
@@ -351,16 +351,21 @@ Versions are cut by CI from the commit types. Nobody pushes a tag. When the chec
 `feat` is the next minor. Otherwise any `fix` or `perf` is the next patch. Anything else (`docs`,
 `test`, `chore`, `ci`, `refactor`, `build`, `style`) releases nothing.
 
-Before anything is tagged, CI builds the new version as the release will: every binary target and
+Before anything is tagged, CI builds the new version as the release will: every required binary target and
 the amd64 image. Then it commits `release: X.Y.Z` (the version in `Cargo.toml`, `Cargo.lock` and this
-README) and tags `vX.Y.Z`. The release workflow builds the binaries again from the tag. Once all of
-them are built, it pushes the image `snodra/snodra-catalog:X.Y.Z` and checks that the image reports
+README) and tags `vX.Y.Z`. The release workflow builds the binaries again from the tag. Once every
+required one is built, it pushes the image `snodra/snodra-catalog:X.Y.Z` and checks that the image reports
 that version. The GitHub release comes last, with the binaries attached. Pull before you push: `main`
 then carries that commit.
 
 - The image needs the repository secrets `DOCKERHUB_USERNAME` and `DOCKERHUB_TOKEN`. Without them the
   release skips the image with a notice and still publishes the binaries; once they are set, run the
   `release` workflow by hand with the tag to push its image.
+- The macOS archives are best-effort: GitHub's macOS runners are often unavailable, so a macOS build that
+  fails, runs past 45 minutes or gets no runner holds nothing back. The tag, the image and the GitHub release
+  go out with the Linux and Windows archives, the release notes list the platforms attached and the run shows a
+  warning. Once macOS runners are free, run the `release` workflow by hand with the tag: it builds only
+  the archives the release lacks and attaches them, and pushes the same image again.
 - Below 1.0.0, any `type!:` subject and any line starting `BREAKING CHANGE:` count as a minor, never
   a major. 1.0.0 is declared by hand.
 - Only tags shaped `vN.N.N` count. The highest one reachable from `main` is the last release.
