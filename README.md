@@ -60,12 +60,22 @@ services:
       POSTGRES_USER: catalog
       POSTGRES_PASSWORD: secret
       POSTGRES_DB: catalog
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U catalog -d catalog"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
   snodra-catalog:
     image: snodra/snodra-catalog:0.1.1
     environment:
       SNODRA_SERVER_ADDRESS: static://snodra-server:7000
       SNODRA_CATALOG_DATABASE_URL: postgres://catalog:secret@catalog-db:5432/catalog
-    depends_on: [snodra-server, catalog-db]
+    restart: unless-stopped
+    depends_on:
+      snodra-server:
+        condition: service_started
+      catalog-db:
+        condition: service_healthy
 ```
 
 The image `snodra/snodra-catalog` is pushed to Docker Hub by the release's image step, which runs
@@ -309,7 +319,7 @@ image, named in full by `SNODRA_SERVER_IMAGE` (CI pins it in `.github/workflows/
 repository variable `SNODRA_SERVER_VERSION` overrides the pin). Docker must be running.
 
 ```sh
-SNODRA_SERVER_IMAGE=snodra/snodra-server:0.13.0 cargo test -- --test-threads=1
+SNODRA_SERVER_IMAGE=snodra/snodra-server:0.13.1 cargo test -- --test-threads=1
 cargo clippy --all-targets -- -D warnings
 cargo fmt --check
 ```
