@@ -35,8 +35,14 @@ opentelemetry = { version = "0.33.1", default-features = false, features = ["met
 opentelemetry_sdk = { version = "0.33.1", default-features = false, features = ["metrics", "rt-tokio"] }
 opentelemetry-otlp = { version = "0.33.1", default-features = false, features = ["grpc-tonic", "metrics"] }
 # Health (as the hub): the gRPC health service and a `--health-check` probe of it.
-tonic = "0.14.8"
+tonic = { version = "0.14.8", features = ["tls-ring", "tls-native-roots"] }
 tonic-health = "0.14.8"
+# The `Catalog` gRPC client of `export`, generated from the vendored proto/hub.proto (build.rs).
+tonic-prost = "0.14.8"
+prost = "0.14.4"
+
+[build-dependencies]
+tonic-prost-build = "0.14.8"
 
 [dev-dependencies]
 tokio = { version = "1.54.1", features = ["full", "test-util"] }

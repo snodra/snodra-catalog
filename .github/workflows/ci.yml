@@ -36,6 +36,23 @@ jobs:
           components: rustfmt
       - run: cargo fmt --all -- --check
 
+  # `export` reads the hub's Catalog service through a client generated from proto/hub.proto, a
+  # byte-identical copy of the server's (the source of truth).
+  proto-sync:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          repository: snodra/snodra-server
+          ref: ${{ vars.SNODRA_SERVER_REF || 'main' }}
+          path: server
+          persist-credentials: false
+      - name: hub.proto must equal the server's
+        run: SNODRA_PROTO_SYNC_REQUIRED=true SNODRA_PROTO_SOURCE="$GITHUB_WORKSPACE/server/proto/hub.proto" bash scripts/check-proto-sync.sh
+
   clippy:
     runs-on: ubuntu-latest
     steps:
@@ -107,7 +124,7 @@ jobs:
   # publishing secret. `push` writes the same bump, checks it gives the same tree, commits, tags
   # and pushes.
   version:
-    needs: [fmt, clippy, test, scripts]
+    needs: [fmt, proto-sync, clippy, test, scripts]
     # Pushes to main of this repository only: never a fork or a pull request, and never the
     # release commit itself (a GITHUB_TOKEN push starts no workflow anyway).
     if: >-

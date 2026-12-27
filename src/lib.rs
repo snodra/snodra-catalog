@@ -16,9 +16,11 @@ use tokio_util::sync::CancellationToken;
 
 pub mod cli;
 pub mod compat;
+pub mod export;
 pub mod handlers;
 pub mod health;
 pub mod messages;
+pub mod proto;
 pub mod settings;
 pub mod store;
 pub mod telemetry;

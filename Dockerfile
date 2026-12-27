@@ -1,13 +1,16 @@
 # syntax=docker/dockerfile:1
 # snodra-catalog, from the repository root: docker buildx build -t snodra-catalog .
 FROM rust:1.99-bookworm AS builder
-# protoc: the snodra-messaging build script generates the hub client.
+# protoc: the snodra-messaging build script and this crate's (the Catalog client of `export`) run it.
 RUN apt-get update && apt-get install -y --no-install-recommends protobuf-compiler \
     && rm -rf /var/lib/apt/lists/*
 WORKDIR /app
 COPY Cargo.toml Cargo.lock ./
 # The migrations are embedded in the binary (sqlx::migrate!).
 COPY migrations ./migrations
+COPY build.rs ./
+# The Catalog client of `export` is generated from the vendored hub.proto.
+COPY proto ./proto
 COPY src ./src
 RUN cargo build --release --locked --bin snodra-catalog
 

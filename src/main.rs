@@ -6,21 +6,26 @@
 //!   image's `HEALTHCHECK`) and exits 0 when it is `SERVING`, 1 otherwise;
 //! - `snodra-catalog --version` prints the version;
 //! - `snodra-catalog check …` asks the catalogue, through a hub, how a schema file compares with
-//!   the recorded history (a CI step, see [`snodra_catalog::cli`]).
+//!   the recorded history (a CI step, see [`snodra_catalog::cli`]);
+//! - `snodra-catalog export …` writes a hub's live catalogue as JSON Schema files (see
+//!   [`snodra_catalog::export`]).
 
 use std::process::ExitCode;
 use std::time::Duration;
 
-use snodra_catalog::{SERVICE, Settings, cli, health, telemetry};
+use snodra_catalog::{SERVICE, Settings, cli, export, health, telemetry};
 use snodra_messaging::Config;
 
-const USAGE: &str = "usage:\n  snodra-catalog                 run the catalogue\n  snodra-catalog --health-check  probe the local catalogue's gRPC health service\n  snodra-catalog --version       print the version\n  snodra-catalog check ...       check a schema file against the catalogue (snodra-catalog check --help)";
+const USAGE: &str = "usage:\n  snodra-catalog                 run the catalogue\n  snodra-catalog --health-check  probe the local catalogue's gRPC health service\n  snodra-catalog --version       print the version\n  snodra-catalog check ...       check a schema file against the catalogue (snodra-catalog check --help)\n  snodra-catalog export ...      write the hub's live catalogue as JSON Schema files (snodra-catalog export --help)";
 const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.first().map(String::as_str) == Some("check") {
         return check(&args[1..]);
+    }
+    if args.first().map(String::as_str) == Some("export") {
+        return export(&args[1..]);
     }
     let mode = match args.iter().map(String::as_str).collect::<Vec<_>>()[..] {
         [] => Mode::Run,
@@ -85,6 +90,39 @@ fn check(args: &[String]) -> ExitCode {
         Err(e) => {
             eprintln!("snodra-catalog check: cannot start the runtime: {e}");
             ExitCode::from(cli::EXIT_ERROR)
+        }
+    }
+}
+
+/// `snodra-catalog export …`: exit 0 written, 2 usage or connection error, or the catalogue off.
+fn export(args: &[String]) -> ExitCode {
+    if args.iter().any(|a| a == "--help" || a == "-h") {
+        println!("{}", export::USAGE);
+        return ExitCode::SUCCESS;
+    }
+    let parsed = match export::parse(args) {
+        Ok(parsed) => parsed,
+        Err(e) => {
+            eprintln!("snodra-catalog export: {e}\n\n{}", export::USAGE);
+            return ExitCode::from(export::EXIT_ERROR);
+        }
+    };
+    // The library's settings (address, token, TLS, OAuth2) from the environment, as the export
+    // service. Set before any thread exists, so changing the environment is sound.
+    // SAFETY: single-threaded here: no runtime or other thread has started.
+    unsafe { std::env::set_var("SNODRA_SERVICE_NAME", export::EXPORT_SERVICE) };
+    let config = match Config::from_env() {
+        Ok(config) => config,
+        Err(e) => {
+            eprintln!("snodra-catalog export: invalid hub settings: {e}");
+            return ExitCode::from(export::EXIT_ERROR);
+        }
+    };
+    match tokio::runtime::Runtime::new() {
+        Ok(runtime) => ExitCode::from(runtime.block_on(export::run(parsed, config))),
+        Err(e) => {
+            eprintln!("snodra-catalog export: cannot start the runtime: {e}");
+            ExitCode::from(export::EXIT_ERROR)
         }
     }
 }

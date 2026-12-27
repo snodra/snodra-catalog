@@ -37,6 +37,8 @@ same history, so a pod that registers on any hub is checked the same way.
 - **Audit.** Who registered, set a policy, deprecated or retired what, and when.
 - **A CI check.** `snodra-catalog check` asks the catalogue whether a schema file would break its
   readers before anything is deployed.
+- **An export.** `snodra-catalog export` writes a hub's live catalogue as JSON Schema files and an
+  index, for client generators.
 
 > The hubs call the add-on from Snodra Server 0.12.0; the Accept action of the dashboard needs 0.14.0. With an earlier hub, the add-on registers
 > and answers `Check`, but no hub records registrations. The dashboard's history, audit and
@@ -181,6 +183,98 @@ A GitHub Actions step (pin the release you want):
 On a hub with access control, the check service needs an ACL entry like any caller (a token for
 `snodra-catalog-check`); `snodra.catalog.Check` needs no `send` pattern: any authenticated client
 may send it.
+
+## Exporting the catalogue
+
+`snodra-catalog export` writes a hub's live catalogue (the contracts the connected services declare
+now) as JSON Schema files, for client generators. It reads the hub's `snodra.hub.v1.Catalog` gRPC
+service once (`List` with the event contracts) and needs neither the add-on nor PostgreSQL: any
+Snodra Server 0.15.0 or later answers.
+
+```sh
+export SNODRA_SERVER_TOKEN_FILE=/run/secrets/snodra-token   # or SNODRA_SERVER_TOKEN
+snodra-catalog export --hub hub.example.com:7000 --out contracts --events
+```
+
+```text
+contracts/
+  index.json
+  orders.PlaceOrder/v1-r1.payload.schema.json
+  orders.PlaceOrder/v1-r1.response.schema.json
+  orders.FindOrders/v2-r1.payload.schema.json
+  orders.FindOrders/v2-r1.response.schema.json
+  events/shipping.OrderShipped/v3.schema.json
+```
+
+| Argument | Meaning |
+|---|---|
+| `--hub` | the hub's gRPC address (`host:port`, `static://host:port`, `dns:///name:port`; the first hub of a list); default `SNODRA_SERVER_ADDRESS` |
+| `--out` | the directory to write; it must be new or empty |
+| `--type` | export only this type; repeat it for several. Each must be live |
+| `--events` | write the live event contracts too, under `events/` |
+| `--format` | `json-schema`, the only format |
+| `--token` | the hub token. Prefer `SNODRA_SERVER_TOKEN` or `SNODRA_SERVER_TOKEN_FILE`, read by default: a command-line argument is visible to other processes on the machine |
+
+The call authenticates like a hub client: a token from the hub's ACL, an OAuth2 access token
+(`SNODRA_SERVER_OAUTH2_*`, client id `snodra-catalog-export` unless set) or a client certificate
+(`SNODRA_SERVER_TLS_*`), with TLS from the library's `SNODRA_SERVER_TLS_*` variables.
+
+Each file is the hub's canonical document with `$id` set to `snodra:<type>:<kind>:v<payload>`
+(`snodra:<type>:<kind>:v<payload>:r<response>` for a response) and `title` set to the type name when
+the document has none. `index.json` lists one row per contract:
+
+```json
+[
+  {
+    "type": "orders.PlaceOrder", "kind": "command",
+    "payloadVersion": 1, "responseVersion": 1,
+    "shared": false, "subscription": false, "override": false,
+    "payloadHash": "4f1c…", "responseHash": "9a02…",
+    "files": ["orders.PlaceOrder/v1-r1.payload.schema.json", "orders.PlaceOrder/v1-r1.response.schema.json"]
+  },
+  {
+    "type": "shipping.OrderShipped", "kind": "event",
+    "payloadVersion": 3, "responseVersion": null,
+    "shared": false, "subscription": false, "override": false,
+    "payloadHash": "c7e9…", "responseHash": null,
+    "files": ["events/shipping.OrderShipped/v3.schema.json"]
+  }
+]
+```
+
+`override` says the documents are checked-in overrides rather than library-generated; the hashes
+are the SHA-256 of the canonical documents, as the hub's dashboard and `Catalog` service show them. A
+type name is its directory name when it matches `^[A-Za-z0-9_.-]{1,200}$` (and is not `.`, `..`,
+`events`, `index.json`, or a name another type differs from only in letter case); any other name
+becomes `sha256-<hex of the name>`: read `files` in the index rather than guessing paths. Nothing is
+ever written outside `--out`.
+
+| Exit | When |
+|---|---|
+| `0` | written |
+| `2` | a usage error, a hub that does not answer or refuses the call, a `--type` that is not live, an `--out` that is not empty, or a hub whose catalogue is off (`the catalogue is off on this hub`; nothing is written) |
+
+Generators then read the files, one language per tool the site names:
+
+```sh
+# TypeScript, Go and Kotlin: quicktype
+npx quicktype --src-lang schema --lang typescript --out src/contracts.ts \
+  contracts/orders.PlaceOrder/v1-r1.payload.schema.json contracts/orders.PlaceOrder/v1-r1.response.schema.json
+npx quicktype --src-lang schema --lang go --package contracts --out contracts.go \
+  contracts/orders.PlaceOrder/*.schema.json
+npx quicktype --src-lang schema --lang kotlin --framework just-types --out Contracts.kt \
+  contracts/orders.PlaceOrder/*.schema.json
+
+# Python: datamodel-code-generator (pydantic models)
+datamodel-codegen --input contracts/orders.PlaceOrder/v1-r1.payload.schema.json \
+  --input-file-type jsonschema --output-model-type pydantic_v2.BaseModel --output place_order.py
+```
+
+The export documents the wire; it does not replace the library. A service still declares and
+sends its contracts through its Snodra library's own message types (the library generates their
+schemas and the hub checks them at registration), so generated types must match those message
+types, not stand in for them. Use them for clients outside a Snodra library, for documentation, or
+to check by hand what a type looks like on the wire.
 
 ## The reserved types
 
@@ -334,9 +428,14 @@ Each answer comes with short reasons that name the JSON path, for example
 
 Branches off `main`, conventional commits, a pull request with a green workflow.
 
-The tests run PostgreSQL 18 in containers, and the end-to-end test (`tests/e2e.rs`) a hub from its
-image, named in full by `SNODRA_SERVER_IMAGE` (CI pins it in `.github/workflows/ci.yml`; the
-repository variable `SNODRA_SERVER_VERSION` overrides the pin). Docker must be running.
+The tests run PostgreSQL 18 in containers, and the end-to-end tests (`tests/e2e.rs`,
+`tests/export.rs`) a hub from its image, named in full by `SNODRA_SERVER_IMAGE` (CI pins it in
+`.github/workflows/ci.yml`; the repository variable `SNODRA_SERVER_VERSION` overrides the pin).
+Docker must be running.
+
+`export`'s `Catalog` client is generated (`build.rs`, protoc) from `proto/hub.proto`, a
+byte-identical copy of snodra-server's `proto/hub.proto`; when the server's changes, copy it again.
+`scripts/check-proto-sync.sh` compares the two (CI's `proto-sync` job, against the server's `main`).
 
 ```sh
 SNODRA_SERVER_IMAGE=snodra/snodra-server:0.15.0 cargo test -- --test-threads=1

@@ -3091,6 +3091,7 @@ dependencies = [
  "opentelemetry",
  "opentelemetry-otlp",
  "opentelemetry_sdk",
+ "prost",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -3102,6 +3103,8 @@ dependencies = [
  "tokio-util",
  "tonic",
  "tonic-health",
+ "tonic-prost",
+ "tonic-prost-build",
  "tracing",
  "tracing-subscriber",
 ]

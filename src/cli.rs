@@ -89,54 +89,81 @@ const VALUED: [&str; 8] = [
     "--response-schema",
 ];
 
-/// Parses the arguments after `check`. A mistake is a message for the user (exit [`EXIT_ERROR`]).
-pub fn parse(args: &[String]) -> Result<CheckArgs, String> {
-    let mut values: std::collections::HashMap<&'static str, String> = Default::default();
-    let (mut strict, mut generated) = (false, false);
+/// The arguments of a subcommand, split: every valued argument's values and the flags given.
+#[derive(Debug, Default)]
+pub(crate) struct Tokens {
+    pub values: std::collections::HashMap<&'static str, Vec<String>>,
+    pub flags: Vec<&'static str>,
+}
+
+impl Tokens {
+    /// The one value of `key`, taken out.
+    pub fn take(&mut self, key: &str) -> Option<String> {
+        self.values.remove(key).and_then(|mut v| v.pop())
+    }
+
+    pub fn flag(&self, name: &str) -> bool {
+        self.flags.contains(&name)
+    }
+}
+
+/// Splits `args` (`--name value` or `--name=value`, and bare flags). A valued argument given twice
+/// is an error unless it is `repeatable`; so is a flag given twice, an unknown argument, or an
+/// empty value.
+pub(crate) fn tokenize(
+    args: &[String],
+    flags: &[&'static str],
+    valued: &[&'static str],
+    repeatable: &[&str],
+) -> Result<Tokens, String> {
+    let mut tokens = Tokens::default();
     let mut rest = args.iter();
     while let Some(arg) = rest.next() {
         let (name, inline) = match arg.split_once('=') {
             Some((name, value)) if name.starts_with("--") => (name, Some(value.to_string())),
             _ => (arg.as_str(), None),
         };
-        match name {
-            "--strict" | "--generated" if inline.is_none() => {
-                let flag = if name == "--strict" {
-                    &mut strict
-                } else {
-                    &mut generated
-                };
-                if *flag {
-                    return Err(format!("{name} given twice"));
-                }
-                *flag = true;
+        if let Some(&flag) = flags.iter().find(|&&f| f == name)
+            && inline.is_none()
+        {
+            if tokens.flag(flag) {
+                return Err(format!("{flag} given twice"));
             }
-            _ => {
-                let Some(&key) = VALUED.iter().find(|&&k| k == name) else {
-                    return Err(if name.starts_with('-') {
-                        format!("unknown argument {name}")
-                    } else {
-                        format!("unexpected argument {name}")
-                    });
-                };
-                let value = match inline {
-                    Some(value) => value,
-                    None => rest
-                        .next()
-                        .filter(|v| !v.starts_with("--"))
-                        .cloned()
-                        .ok_or_else(|| format!("{key} needs a value"))?,
-                };
-                if value.is_empty() {
-                    return Err(format!("{key} needs a value"));
-                }
-                if values.insert(key, value).is_some() {
-                    return Err(format!("{key} given twice"));
-                }
-            }
+            tokens.flags.push(flag);
+            continue;
         }
+        let Some(&key) = valued.iter().find(|&&k| k == name) else {
+            return Err(if name.starts_with('-') {
+                format!("unknown argument {name}")
+            } else {
+                format!("unexpected argument {name}")
+            });
+        };
+        let value = match inline {
+            Some(value) => value,
+            None => rest
+                .next()
+                .filter(|v| !v.starts_with("--"))
+                .cloned()
+                .ok_or_else(|| format!("{key} needs a value"))?,
+        };
+        if value.is_empty() {
+            return Err(format!("{key} needs a value"));
+        }
+        let entry = tokens.values.entry(key).or_default();
+        if !entry.is_empty() && !repeatable.contains(&key) {
+            return Err(format!("{key} given twice"));
+        }
+        entry.push(value);
     }
-    let mut take = |key: &str| values.remove(key);
+    Ok(tokens)
+}
+
+/// Parses the arguments after `check`. A mistake is a message for the user (exit [`EXIT_ERROR`]).
+pub fn parse(args: &[String]) -> Result<CheckArgs, String> {
+    let mut tokens = tokenize(args, &["--strict", "--generated"], &VALUED, &[])?;
+    let (strict, generated) = (tokens.flag("--strict"), tokens.flag("--generated"));
+    let mut take = |key: &str| tokens.take(key);
     let required = |value: Option<String>, key: &str| value.ok_or(format!("{key} is required"));
     let version = |value: String, key: &str| {
         value
