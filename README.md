@@ -339,7 +339,7 @@ image, named in full by `SNODRA_SERVER_IMAGE` (CI pins it in `.github/workflows/
 repository variable `SNODRA_SERVER_VERSION` overrides the pin). Docker must be running.
 
 ```sh
-SNODRA_SERVER_IMAGE=snodra/snodra-server:0.14.0 cargo test -- --test-threads=1
+SNODRA_SERVER_IMAGE=snodra/snodra-server:0.15.0 cargo test -- --test-threads=1
 cargo clippy --all-targets -- -D warnings
 cargo fmt --check
 ```
