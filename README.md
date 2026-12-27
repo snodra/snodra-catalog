@@ -66,7 +66,10 @@ services:
       timeout: 3s
       retries: 10
   snodra-catalog:
-    image: snodra/snodra-catalog:0.1.1
+    # Built from the release's tag; once the release's image step has run, use
+    # `image: snodra/snodra-catalog:0.2.0` instead.
+    build:
+      context: https://github.com/snodra/snodra-catalog.git#v0.2.0
     environment:
       SNODRA_SERVER_ADDRESS: static://snodra-server:7000
       SNODRA_CATALOG_DATABASE_URL: postgres://catalog:secret@catalog-db:5432/catalog
@@ -79,9 +82,9 @@ services:
 ```
 
 The image `snodra/snodra-catalog` is pushed to Docker Hub by the release's image step, which runs
-once the repository's Docker Hub secrets are set (see [Releases](#releases)). Until a version's
-image is there, build it from a checkout (`docker build -t snodra-catalog:local .`) and set the
-service's `image:` to `snodra-catalog:local`.
+once the repository's Docker Hub secrets are set (see [Releases](#releases)); it is not there yet,
+so the compose file builds the image from the release's tag. Once a version's image is published,
+replace the `build:` with `image: snodra/snodra-catalog:<version>`.
 
 Or the binary from a [release](https://github.com/snodra/snodra-catalog/releases) (Linux, macOS,
 Windows):
@@ -168,7 +171,7 @@ A GitHub Actions step (pin the release you want):
   env:
     SNODRA_SERVER_TOKEN: ${{ secrets.SNODRA_SERVER_TOKEN }}
   run: |
-    curl -fsSL https://github.com/snodra/snodra-catalog/releases/download/v0.1.0/snodra-catalog-v0.1.0-x86_64-unknown-linux-musl.tar.gz | tar xz
+    curl -fsSL https://github.com/snodra/snodra-catalog/releases/download/v0.2.0/snodra-catalog-v0.2.0-x86_64-unknown-linux-musl.tar.gz | tar xz
     ./snodra-catalog check --hub hub.example.com:7000 \
       --type orders.PlaceOrder --kind command \
       --payload-version 2 --schema schemas/orders.PlaceOrder.v2.json \
@@ -187,14 +190,15 @@ refuses their registration from any service but `snodra-catalog`.
 | Type | Kind | What it does |
 |---|---|---|
 | `snodra.catalog.Check` | query | how each contract (at most 256) compares with the history; records nothing |
-| `snodra.catalog.Record` | command | records the contracts of a registration a hub accepted (the hubs only) |
+| `snodra.catalog.Record` | command | records the contracts of a registration a hub accepted, with their verdicts (the hubs only); answers the conflicts it found |
 | `snodra.catalog.History` | query | the recorded versions, a page (at most 500) at a time |
-| `snodra.catalog.Lifecycle` | query | every deprecated or retired contract and every type's own policy |
+| `snodra.catalog.Lifecycle` | query | every deprecated or retired contract and every type's own policy (at most 50 000 of each; `truncated` past that) |
 | `snodra.catalog.Audit` | query | the audit trail, newest first, a page at a time |
 | `snodra.catalog.SetPolicy` | command | sets a type's policy |
 | `snodra.catalog.Deprecate` | command | deprecates a contract, with a message and an optional retirement date |
 | `snodra.catalog.Undeprecate` | command | makes a contract active again |
 | `snodra.catalog.Retire` | command | retires a contract now |
+| `snodra.catalog.Accept` | command | accepts a contract recorded with a breaking verdict, or with a conflicting content |
 
 A contract is the routing identity: `(type, payload version, response version)` for a command or a
 query, `(type, payload version)` for an event (response version 0). `Check` answers per contract
@@ -203,9 +207,22 @@ one verdict, the worst of its lines: `retired`, `content-changed`, `incompatible
 
 - a document version not recorded is compared with the lower versions of its line, or answers
   `new` when there is none;
-- a recorded version with the same canonical content (keys sorted, no insignificant whitespace) is
-  `compatible`: nothing new; with other content, `content-changed` (the first content is kept);
+- a recorded version with the same canonical content (keys sorted, no insignificant whitespace)
+  answers the verdict it was recorded with when that was `incompatible` or `content-changed` and no
+  admin accepted it (`Accept`), so a breaking version a hub let through (warned, or unchecked during
+  an outage and judged later) never becomes the baseline by being recorded; a version recorded
+  unchecked is compared with the lower versions again; otherwise `compatible`: nothing new;
+- a recorded version with other content is `content-changed` (the first content stays on the line).
+  When a hub records another content for a recorded version (two hubs, or a pod that changed its
+  documents without a new version), the other content is kept apart as a conflict, audited
+  `content-changed` with both hashes and returned in `Record`'s answer; both contents then answer
+  `content-changed` until an admin accepts the contract;
 - a contract retired, or deprecated with a retirement date that has passed, is `retired`.
+
+A `Check` carries at most 256 contracts; each schema document is at most 64 KiB in its canonical
+form and nested at most 100 levels (the hub's limits); a larger one is refused. The comparisons
+run off the add-on's request threads, each within one million schema node visits: past that the
+answer is `cannot-prove` with the reason `too complex to compare`.
 
 The admin commands carry the `actor` the hub sets from the caller (its ACL entry, JWT subject or
 dashboard token); a command without one is refused. A refusal (a missing actor, an unknown policy,
@@ -220,16 +237,18 @@ The migrations (`migrations/`) create:
 | Table | Holds |
 |---|---|
 | `catalog_versions` | one row per contract: both documents, their SHA-256, first and last seen, the services that registered it |
-| `catalog_documents` | the version lines: per type, role (`payload`, `response`, `event`) and version, the first document recorded and whether it is a checked-in override |
+| `catalog_documents` | the version lines: per type, role (`payload`, `response`, `event`) and version, the first document recorded, whether it is a checked-in override, the verdict and reasons it was recorded with, and who accepted it and when |
+| `catalog_conflicts` | another content recorded for a version already on its line: its hash and document, the hash on the line, the hub, and who accepted it and when |
 | `catalog_policies` | a type's own policy (none: the default) |
 | `catalog_lifecycle` | a contract's state (`deprecated`, `retired`), message and retirement date (none: active) |
-| `catalog_audit` | at, actor, hub id, action (`registered`, `policy-set`, `deprecated`, `undeprecated`, `retired`), subject and detail |
+| `catalog_audit` | at, actor, hub id, action (`registered`, `content-changed`, `policy-set`, `deprecated`, `undeprecated`, `retired`, `accepted`), subject and detail |
 
 ## Operation
 
 - **Several hubs, several replicas.** Every hub that accepts a registration records it. Each write is
   one transaction and idempotent: one version row per contract, and one `registered` audit entry per
-  contract and instance, however many hubs record it.
+  contract, instance, documents and verdict, however many hubs record it (a stable instance id that
+  comes back with other documents, or the same ones judged otherwise, is audited again).
 - **Health.** `SERVING` while at least one hub has the add-on registered and the database answers.
 - **Audit paging.** `Audit` pages by entry id, newest first (`before` is the previous page's `next`).
   Ids are taken when a transaction starts writing and become visible when it commits, so an entry
@@ -247,7 +266,7 @@ The migrations (`migrations/`) create:
   Versions, documents, policies and lifecycle are never deleted.
 - **Access control.** The hub's ACL entry of the add-on needs `catalog = true` (only service
   `snodra-catalog` may register `snodra.catalog.*`). `Check`, `History` and `Lifecycle` may be sent
-  by any authenticated client; `Audit`, `SetPolicy`, `Deprecate`, `Undeprecate` and `Retire` need
+  by any authenticated client; `Audit`, `SetPolicy`, `Deprecate`, `Undeprecate`, `Retire` and `Accept` need
   `catalog-admin = true`; `Record` is refused from every client (the hubs send it).
 - **Image.** `snodra/snodra-catalog:X.Y.Z` is distroless and runs as `nonroot`; its `HEALTHCHECK`
   runs `--health-check` on port 7090.
@@ -262,7 +281,8 @@ A type has one policy, `BACKWARD` by default: `BACKWARD`, `FORWARD`, `FULL` or `
 The payload documents of a type form one version line and its response documents another (an event
 has only the payload line). A new document version is compared with the highest recorded lower
 version of its line, or with every lower one under a `_TRANSITIVE` policy. A version already recorded
-is compared for content only, and a document version unchanged in a new contract is not checked again.
+is compared for content (and answers its recorded breaking verdict until accepted, see above), and a
+document version unchanged in a new contract is not checked again.
 
 The reader of a payload is the new handler; the reader of a response is the old caller. So a response
 gets the reverse check of a payload:
