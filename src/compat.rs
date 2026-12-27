@@ -26,7 +26,9 @@
 //! override writer that declares properties and says nothing about `additionalProperties` may
 //! write any other property ([`ReadOptions`], [`check_line_with`]).
 
+use std::cell::Cell;
 use std::fmt;
+use std::rc::Rc;
 use std::str::FromStr;
 
 use serde_json::{Map, Value};
@@ -186,9 +188,30 @@ pub struct ReadOptions {
     pub writer_is_override: bool,
 }
 
+/// The schema nodes one check of a document against its line may visit, every comparison of every
+/// older version together. Two nested unions compare branch by branch, so a small document can ask
+/// for a very long comparison: past this many visits the answer is [`Outcome::CannotProve`]
+/// ([`TOO_COMPLEX`]), unless an incompatibility was already found.
+pub const MAX_STEPS: usize = 1_000_000;
+
+/// The reason of a comparison that ran out of [`MAX_STEPS`].
+pub const TOO_COMPLEX: &str = "too complex to compare";
+
 /// [`check_line`] over documents that may be checked-in overrides: in each comparison the writer's
 /// [`Doc::schema_override`] decides how its undeclared properties are read ([`ReadOptions`]).
 pub fn check_line_with(policy: PolicySpec, role: Role, new: Doc<'_>, older: &[Doc<'_>]) -> Outcome {
+    check_line_within(policy, role, new, older, MAX_STEPS)
+}
+
+/// [`check_line_with`] within `steps` schema node visits.
+pub fn check_line_within(
+    policy: PolicySpec,
+    role: Role,
+    new: Doc<'_>,
+    older: &[Doc<'_>],
+    steps: usize,
+) -> Outcome {
+    let budget = Rc::new(Cell::new(steps));
     let dirs = directions(policy.policy, role);
     let targets: Vec<(usize, Doc<'_>)> = if policy.transitive {
         older.iter().copied().enumerate().collect()
@@ -208,12 +231,13 @@ pub fn check_line_with(policy: PolicySpec, role: Role, new: Doc<'_>, older: &[Do
                 Direction::NewReadsOld => (new, old),
                 Direction::OldReadsNew => (old, new),
             };
-            let outcome = can_read_with(
+            let outcome = read_within(
                 reader.schema,
                 writer.schema,
                 ReadOptions {
                     writer_is_override: writer.schema_override,
                 },
+                Rc::clone(&budget),
             );
             let mut prefix = String::new();
             if targets.len() > 1 {
@@ -244,7 +268,16 @@ pub fn can_read(reader: &Value, written: &Value) -> Outcome {
 
 /// [`can_read`] with the writer read as `options` say.
 pub fn can_read_with(reader: &Value, written: &Value, options: ReadOptions) -> Outcome {
-    let mut acc = Acc::with(options);
+    read_within(reader, written, options, Rc::new(Cell::new(MAX_STEPS)))
+}
+
+fn read_within(
+    reader: &Value,
+    written: &Value,
+    options: ReadOptions,
+    budget: Rc<Cell<usize>>,
+) -> Outcome {
+    let mut acc = Acc::with(options, budget);
     read(reader, written, "", &mut acc);
     acc.outcome()
 }
@@ -256,21 +289,41 @@ struct Acc {
     unproven: Vec<String>,
     /// The writer is a checked-in override: its missing `additionalProperties` means open.
     writer_override: bool,
+    /// The node visits left, shared by every accumulator of one check.
+    budget: Rc<Cell<usize>>,
 }
 
 impl Acc {
-    fn with(options: ReadOptions) -> Acc {
+    fn with(options: ReadOptions, budget: Rc<Cell<usize>>) -> Acc {
         Acc {
             writer_override: options.writer_is_override,
+            budget,
             ..Acc::default()
         }
     }
 
-    /// An empty accumulator under the same options.
+    /// An empty accumulator under the same options and budget.
     fn trial(&self) -> Acc {
         Acc {
             writer_override: self.writer_override,
+            budget: Rc::clone(&self.budget),
             ..Acc::default()
+        }
+    }
+
+    /// Takes one node visit; false (with the reason noted once) when none is left.
+    fn step(&mut self) -> bool {
+        match self.budget.get() {
+            0 => {
+                if !self.unproven.iter().any(|r| r == TOO_COMPLEX) {
+                    self.unproven.push(TOO_COMPLEX.to_string());
+                }
+                false
+            }
+            n => {
+                self.budget.set(n - 1);
+                true
+            }
         }
     }
 
@@ -609,6 +662,9 @@ impl<'a> Node<'a> {
 }
 
 fn read(reader: &Value, written: &Value, path: &str, acc: &mut Acc) {
+    if !acc.step() {
+        return;
+    }
     let reader_shape = classify(reader, path);
     if matches!(reader_shape, Shape::Any) {
         return;
@@ -645,11 +701,20 @@ fn read(reader: &Value, written: &Value, path: &str, acc: &mut Acc) {
 /// The branches of a reader's union, nested unions flattened. A `oneOf` (at any level) is
 /// flattened only when its branches are disjoint, where exactly one and at least one are the same;
 /// otherwise it stays as one branch the checker cannot compare.
-fn flatten<'a>(branches: &'a [Value], one: bool, path: &str, out: &mut Vec<Shape<'a>>) {
+fn flatten<'a>(
+    branches: &'a [Value],
+    one: bool,
+    path: &str,
+    out: &mut Vec<Shape<'a>>,
+    acc: &mut Acc,
+) {
     let mut shapes = Vec::new();
     for branch in branches {
+        if !acc.step() {
+            return;
+        }
         match classify(branch, path) {
-            Shape::Union { branches, one } => flatten(branches, one, path, &mut shapes),
+            Shape::Union { branches, one } => flatten(branches, one, path, &mut shapes, acc),
             shape => shapes.push(shape),
         }
     }
@@ -665,12 +730,19 @@ fn flatten<'a>(branches: &'a [Value], one: bool, path: &str, out: &mut Vec<Shape
 
 fn read_union(branches: &[Value], one: bool, writer: &Node<'_>, path: &str, acc: &mut Acc) {
     let mut shapes = Vec::new();
-    flatten(branches, one, path, &mut shapes);
+    flatten(branches, one, path, &mut shapes, acc);
+    if acc.budget.get() == 0 {
+        acc.step();
+        return;
+    }
     for t in writer.written_types() {
         let mut unproven = None;
         let mut typed = Vec::new();
         let mut read_by_one = false;
         for shape in &shapes {
+            if !acc.step() {
+                return;
+            }
             let mut trial = acc.trial();
             match shape {
                 Shape::Any => {
@@ -1731,5 +1803,63 @@ mod tests {
             can_read(&json!(true), &json!({"allOf": []})),
             Outcome::Compatible
         );
+    }
+
+    /// Nested unions `width` wide and `levels` deep: as a reader, every branch but the last
+    /// refuses an object (a required `z` the writer never writes) only after reading its whole
+    /// subtree, so reading a writer nest of the same shape costs (width²)^levels visits.
+    pub(crate) fn union_nest(width: usize, levels: usize, reader: bool) -> Value {
+        let mut s = json!(true);
+        for _ in 0..levels {
+            let branches: Vec<Value> = (0..width)
+                .map(|i| {
+                    if reader && i + 1 < width {
+                        json!({"properties": {"a": s.clone()}, "required": ["z"]})
+                    } else {
+                        json!({"properties": {"a": s.clone()}})
+                    }
+                })
+                .collect();
+            s = json!({"anyOf": branches});
+        }
+        s
+    }
+
+    #[test]
+    fn a_pathological_union_nest_cannot_prove_within_the_budget() {
+        let reader = union_nest(6, 4, true);
+        let writer = union_nest(6, 4, false);
+        // Within the hub's 64 KiB limit, yet about 1.7 million comparisons.
+        assert!(crate::store::canonical(&reader).len() < 64 * 1024);
+        let started = std::time::Instant::now();
+        let outcome = check_line(spec("BACKWARD"), Role::Payload, &reader, &[&writer]);
+        // Under a second optimised (about 0.2 s); an unoptimised test build is a few times slower.
+        let limit = if cfg!(debug_assertions) { 5 } else { 1 };
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(limit),
+            "took {:?}",
+            started.elapsed()
+        );
+        assert!(
+            matches!(&outcome, Outcome::CannotProve(r) if r.iter().any(|r| r.ends_with(TOO_COMPLEX))),
+            "{outcome:?}"
+        );
+        // Shallower, the same nest is compared in full: compatible (the last branch reads it).
+        let (r, w) = (union_nest(6, 2, true), union_nest(6, 2, false));
+        assert_eq!(
+            check_line(spec("BACKWARD"), Role::Payload, &r, &[&w]),
+            Outcome::Compatible
+        );
+        // A small budget runs out on an ordinary document too; a large one does not.
+        let small = order(json!({}), &["id"]);
+        let doc = Doc::generated(&small);
+        assert_eq!(
+            check_line_within(spec("FULL"), Role::Payload, doc, &[doc], 1_000),
+            Outcome::Compatible
+        );
+        assert!(matches!(
+            check_line_within(spec("FULL"), Role::Payload, doc, &[doc], 1),
+            Outcome::CannotProve(_)
+        ));
     }
 }
