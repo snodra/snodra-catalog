@@ -38,8 +38,8 @@ same history, so a pod that registers on any hub is checked the same way.
 - **A CI check.** `snodra-catalog check` asks the catalogue whether a schema file would break its
   readers before anything is deployed.
 
-> The hubs call the add-on from the next Snodra Server release. With an
-> earlier hub, the add-on registers and answers `Check`, but no hub records registrations.
+> The hubs call the add-on from Snodra Server 0.12.0. With an earlier hub, the add-on registers
+> and answers `Check`, but no hub records registrations.
 
 ## Quick start
 
@@ -162,7 +162,8 @@ A GitHub Actions step (pin the release you want):
 ```
 
 On a hub with access control, the check service needs an ACL entry like any caller (a token for
-`snodra-catalog-check`) and the right to send `snodra.catalog.Check`.
+`snodra-catalog-check`); `snodra.catalog.Check` needs no `send` pattern: any authenticated client
+may send it.
 
 ## The reserved types
 
@@ -230,9 +231,10 @@ The migrations (`migrations/`) create:
   add-on's.
 - **Audit retention.** Entries older than `SNODRA_CATALOG_AUDIT_RETENTION_DAYS` are deleted hourly.
   Versions, documents, policies and lifecycle are never deleted.
-- **Access control.** From the Snodra Server release that calls the add-on, the hub's ACL entry of
-  the add-on needs `catalog = true` (only it may register `snodra.catalog.*`), and an admin who sets
-  policies, deprecates or retires needs `catalog-admin = true` (or the dashboard write token).
+- **Access control.** The hub's ACL entry of the add-on needs `catalog = true` (only service
+  `snodra-catalog` may register `snodra.catalog.*`). `Check`, `History` and `Lifecycle` may be sent
+  by any authenticated client; `Audit`, `SetPolicy`, `Deprecate`, `Undeprecate` and `Retire` need
+  `catalog-admin = true`; `Record` is refused from every client (the hubs send it).
 - **Image.** `snodra/snodra-catalog:X.Y.Z` is distroless and runs as `nonroot`; its `HEALTHCHECK`
   runs `--health-check` on port 7090.
 - **Backups.** The database is the only state: back it up like any PostgreSQL database. A hub keeps
@@ -303,7 +305,7 @@ image, named in full by `SNODRA_SERVER_IMAGE` (CI pins it in `.github/workflows/
 repository variable `SNODRA_SERVER_VERSION` overrides the pin). Docker must be running.
 
 ```sh
-SNODRA_SERVER_IMAGE=snodra/snodra-server:0.11.1 cargo test -- --test-threads=1
+SNODRA_SERVER_IMAGE=snodra/snodra-server:0.12.0 cargo test -- --test-threads=1
 cargo clippy --all-targets -- -D warnings
 cargo fmt --check
 ```
