@@ -20,8 +20,9 @@
 //! tells which. No path is ever built from anything else, so nothing is written outside `--out`.
 //!
 //! Nothing is written unless the whole catalogue was read and every document parsed, and `--out`
-//! must be new or empty. The files go into `<out>.tmp-<pid>` first, renamed into place at the
-//! end; a failure removes it, so a failed export leaves nothing. A hub with the catalogue off writes nothing and exits [`EXIT_ERROR`].
+//! must be new or empty. A failed export leaves nothing: into an existing empty directory the
+//! files go straight in and a failure removes what this run wrote there; a new `--out` is written
+//! as `<out>.tmp-<pid>` and renamed into place at the end. A hub with the catalogue off writes nothing and exits [`EXIT_ERROR`].
 //! The connection uses the library's hub settings (`SNODRA_SERVER_ADDRESS`, `SNODRA_SERVER_TOKEN`
 //! or `_FILE`, TLS, mTLS, OAuth2 variables); `--hub` and `--token` override the address and the
 //! token. Prefer the token variables: an argument is visible to other processes.
@@ -326,10 +327,29 @@ pub fn check_out(out: &Path) -> Result<(), String> {
     }
 }
 
-/// Writes `plan` under `out`: into the temporary sibling `<out>.tmp-<pid>` first, then renamed
-/// into place (an empty `out` is removed just before), so a failed export leaves nothing: the
-/// temporary directory, and any parent directory created for it, is removed on failure.
+/// Writes `plan` under `out`, which must be new or an empty directory ([`check_out`]); a failed
+/// export leaves nothing.
+///
+/// - `out` exists (an empty directory, a mount point, `.`, or a symlink to one): the files go
+///   straight into it, and a failure removes only the entries this run wrote there; `out` itself
+///   stays.
+/// - `out` does not exist: the files go into the sibling `<out>.tmp-<pid>`, renamed to `out` at
+///   the end; a failure removes the temporary directory and any parent created for it.
 pub fn write(out: &Path, plan: &Plan) -> Result<(), String> {
+    if std::fs::metadata(out).is_ok_and(|m| m.is_dir()) {
+        let result = write_files(out, plan);
+        if result.is_err() {
+            for name in top_level(plan) {
+                let path = out.join(&name);
+                let _ = match std::fs::symlink_metadata(&path) {
+                    Ok(m) if m.is_dir() => std::fs::remove_dir_all(&path),
+                    Ok(_) => std::fs::remove_file(&path),
+                    Err(_) => Ok(()),
+                };
+            }
+        }
+        return result;
+    }
     let name = out
         .file_name()
         .ok_or_else(|| format!("{} does not name a directory", out.display()))?;
@@ -354,33 +374,37 @@ pub fn write(out: &Path, plan: &Plan) -> Result<(), String> {
     {
         created = up.to_path_buf();
     }
-    let result = write_into(&temp, plan).and_then(|()| {
-        match std::fs::remove_dir(out) {
-            Ok(()) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => {
-                return Err(format!(
-                    "cannot replace {} (it must be new or empty): {e}",
-                    out.display()
-                ));
-            }
-        }
-        std::fs::rename(&temp, out)
-            .map_err(|e| format!("cannot move the export into {}: {e}", out.display()))
-    });
+    let fail = |path: &Path, e: std::io::Error| format!("cannot write {}: {e}", path.display());
+    let result = std::fs::create_dir_all(&temp)
+        .map_err(|e| fail(&temp, e))
+        .and_then(|()| write_files(&temp, plan))
+        .and_then(|()| {
+            std::fs::rename(&temp, out)
+                .map_err(|e| format!("cannot move the export into {}: {e}", out.display()))
+        });
     if result.is_err() {
         let _ = std::fs::remove_dir_all(&created);
     }
     result
 }
 
-/// Writes `plan` into `dir`, which must not exist.
-fn write_into(dir: &Path, plan: &Plan) -> Result<(), String> {
+/// The top-level entries a plan writes: its files' first components and `index.json`.
+fn top_level(plan: &Plan) -> Vec<std::ffi::OsString> {
+    let mut names: Vec<std::ffi::OsString> = plan
+        .files
+        .iter()
+        .filter_map(|(p, _)| p.components().next())
+        .map(|c| c.as_os_str().to_os_string())
+        .chain(std::iter::once("index.json".into()))
+        .collect();
+    names.sort();
+    names.dedup();
+    names
+}
+
+/// Writes `plan` into the existing directory `dir`.
+fn write_files(dir: &Path, plan: &Plan) -> Result<(), String> {
     let fail = |path: &Path, e: std::io::Error| format!("cannot write {}: {e}", path.display());
-    if let Some(parent) = dir.parent().filter(|p| !p.as_os_str().is_empty()) {
-        std::fs::create_dir_all(parent).map_err(|e| fail(parent, e))?;
-    }
-    std::fs::create_dir(dir).map_err(|e| fail(dir, e))?;
     for (relative, bytes) in &plan.files {
         let path = dir.join(relative);
         if let Some(parent) = path.parent() {
@@ -953,9 +977,76 @@ mod tests {
             .collect();
         assert!(!left.iter().any(|n| n.starts_with("out2")), "{left:?}");
 
+        // A failure inside an existing empty directory removes what it wrote, and leaves the
+        // directory itself, empty (a mount point cannot be removed or renamed over).
+        let mount = root.join("mount");
+        std::fs::create_dir(&mount).unwrap();
+        assert!(write(&mount, &broken).is_err());
+        assert!(mount.is_dir(), "the existing directory stays");
+        assert_eq!(
+            std::fs::read_dir(&mount).unwrap().count(),
+            0,
+            "and is empty"
+        );
+        assert!(
+            !std::fs::read_dir(&root).unwrap().any(|e| e
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .contains(".tmp-")),
+            "no temporary directory"
+        );
+        // Written into an existing directory, `out` itself is never removed or replaced.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let inode = std::fs::metadata(&mount).unwrap().ino();
+            write(&mount, &planned).unwrap();
+            assert_eq!(std::fs::metadata(&mount).unwrap().ino(), inode);
+            assert!(mount.join("index.json").is_file());
+            // A symlink to an empty directory: written through, the link kept.
+            let target = root.join("target");
+            std::fs::create_dir(&target).unwrap();
+            let link = root.join("link");
+            std::os::unix::fs::symlink(&target, &link).unwrap();
+            write(&link, &planned).unwrap();
+            assert!(std::fs::symlink_metadata(&link).unwrap().is_symlink());
+            assert!(target.join("index.json").is_file());
+        }
+        // A path with no file name (`<dir>/.`) is written into the directory.
+        let dot = root.join("dot");
+        std::fs::create_dir(&dot).unwrap();
+        write(&dot.join("."), &planned).unwrap();
+        assert!(dot.join("index.json").is_file());
+
         // A non-empty --out is refused before anything is written.
         assert!(check_out(&fresh).is_err());
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn export_into_dot_writes_the_empty_working_directory() {
+        // The only test that changes the working directory; every other path here is absolute.
+        let cwd = temp("cwd");
+        std::fs::create_dir_all(&cwd).unwrap();
+        let before = std::env::current_dir().unwrap();
+        std::env::set_current_dir(&cwd).unwrap();
+        let list = ListCatalogResponse {
+            entries: vec![command("orders.PlaceOrder", 1, 1)],
+            events: vec![],
+        };
+        let planned = plan(&list, &[], false).unwrap();
+        let checked = check_out(Path::new("."));
+        let written = write(Path::new("."), &planned);
+        std::env::set_current_dir(&before).unwrap();
+        checked.unwrap();
+        written.unwrap();
+        assert!(cwd.join("index.json").is_file());
+        assert!(
+            cwd.join("orders.PlaceOrder/v1-r1.payload.schema.json")
+                .is_file()
+        );
+        std::fs::remove_dir_all(&cwd).unwrap();
     }
 
     #[test]

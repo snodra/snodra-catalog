@@ -249,8 +249,10 @@ macOS and Windows: not `.`, `..`, `events` or `index.json` in any letter case, n
 name before its first `.` (`CON`, `PRN`, `AUX`, `NUL`, `COM1`–`COM9`, `LPT1`–`LPT9`, any case), not
 ending in `.` or a space, not starting with `sha256-`, and not a name another type differs from only
 in letter case. Any other name becomes `sha256-<hex of the name>`: read `files` in the index rather
-than guessing paths. Nothing is ever written outside `--out`, and a failed export leaves nothing: the
-files go into a temporary sibling `<out>.tmp-<pid>`, renamed to `--out` once complete.
+than guessing paths. Nothing is ever written outside `--out`, and a failed export leaves nothing: into
+an existing empty directory (a mounted volume, `.`) the files go straight in and a failure removes
+what the run wrote there; a new `--out` is written as a temporary sibling `<out>.tmp-<pid>`, renamed
+to `--out` once complete.
 
 | Exit | When |
 |---|---|
