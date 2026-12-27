@@ -276,7 +276,8 @@ jobs:
             echo "::error::the bump differs from the tree the package job checked"
             exit 1
           fi
-          git commit -m "release: $VERSION"
+          # The first release finds the version already in the tree: its release commit is empty.
+          git commit --allow-empty -m "release: $VERSION"
           git tag -a "v$VERSION" -m "${GITHUB_REPOSITORY#*/} v$VERSION"
 
       - name: push
