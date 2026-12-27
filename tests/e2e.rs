@@ -1,12 +1,9 @@
 //! End to end on Docker: a hub container (the hub's image, `SNODRA_SERVER_IMAGE`, named in full,
-//! for example `snodra/snodra-server:0.11.1`; nothing is tagged locally), PostgreSQL 18 in a
+//! for example `snodra/snodra-server:0.12.0`; nothing is tagged locally), PostgreSQL 18 in a
 //! container, the add-on in process on them, and the `snodra-catalog check` binary run against the
-//! hub as a CI step runs it.
-//!
-//! TODO(phase D, the hub's Task 4): from the hub release that calls the add-on, the hub reserves
-//! `snodra.catalog.*` and refuses a `snodra.catalog.Record` from any other service. v1 must then be
-//! recorded by registering a test service carrying the v1 contract (the hub checks and records it),
-//! not by sending `Record` from the test client as below.
+//! hub as a CI step runs it. The hub must be one that calls the add-on: v1 is recorded the way a
+//! deployment records it, by a service registering the contract (the hub checks it and sends
+//! `snodra.catalog.Record`; it refuses a `Record` from any client).
 
 mod common;
 
@@ -15,15 +12,31 @@ use std::process::Output;
 use std::time::Duration;
 
 use common::*;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use snodra_catalog::messages::Enforcement;
+use snodra_catalog::messages::{Enforcement, History, Kind};
 use snodra_catalog::{SERVICE, handlers};
-use snodra_messaging::{Config, SendOptions, SnodraMessaging};
+use snodra_messaging::{Command, Config, SnodraMessaging, message_type};
 use testcontainers::core::{IntoContainerPort, WaitFor};
 use testcontainers::runners::AsyncRunner;
 use testcontainers::{ContainerAsync, GenericImage, ImageExt};
 
 const GRPC: u16 = 7000;
+
+/// `orders.PlaceOrder` v1 as a service declares it, with the schemas the library generates (a
+/// generated writer is closed: the additive v2 below is compatible with it).
+#[derive(Debug, Serialize, Deserialize, snodra_messaging::MessageSchema)]
+struct PlaceOrder {
+    id: String,
+}
+message_type!(PlaceOrder, "orders.PlaceOrder");
+#[derive(Debug, Serialize, Deserialize, snodra_messaging::MessageSchema)]
+struct Accepted {
+    accepted: bool,
+}
+impl Command for PlaceOrder {
+    type Reply = Accepted;
+}
 
 /// The server image the tests run: `SNODRA_SERVER_IMAGE`, default `snodra-server:dev` (a
 /// developer's own build).
@@ -105,7 +118,7 @@ async fn check_command_exits_by_verdict() {
         SnodraMessaging::builder(Config::new(SERVICE, &hub))
             .await
             .unwrap(),
-        store,
+        store.clone(),
     )
     .start()
     .await
@@ -118,24 +131,47 @@ async fn check_command_exits_by_verdict() {
         "the add-on registers on the hub"
     );
 
-    // v1 recorded as a hub records it (see the TODO above).
+    // v1 is recorded as a deployment records it: a service registers it, the hub checks it with
+    // the add-on and records it.
     let recorder = SnodraMessaging::builder(Config::new("orders-service", &hub))
         .await
         .unwrap()
+        .command_handler(|_: PlaceOrder, _| async { Ok(Accepted { accepted: true }) })
         .start()
         .await
         .unwrap();
-    assert!(recorder.await_hub(Duration::from_secs(20)).await);
-    let v1 = doc(
-        command("orders.PlaceOrder", 1, 1),
-        order_v1(),
-        Some(reply_v1()),
+    assert!(
+        recorder
+            .await_registered(Duration::from_secs(20))
+            .await
+            .unwrap(),
+        "orders-service registers v1"
     );
-    recorder
-        .commands()
-        .send(&record("hub-a", vec![v1]), SendOptions::default())
-        .await
-        .expect("v1 is recorded");
+    let mut recorded_reply = None;
+    for _ in 0..200 {
+        let history = store
+            .history(History {
+                type_name: Some("orders.PlaceOrder".into()),
+                ..History::default()
+            })
+            .await
+            .unwrap();
+        if let Some(v1) = history.versions.iter().find(|v| {
+            v.contract == command("orders.PlaceOrder", 1, 1) && v.contract.kind == Kind::Command
+        }) {
+            assert_eq!(v1.payload_schema["properties"]["id"]["type"], "string");
+            assert_eq!(
+                v1.response_schema.as_ref().unwrap()["properties"]["accepted"]["type"],
+                "boolean"
+            );
+            assert_eq!(v1.services, ["orders-service"]);
+            recorded_reply = v1.response_schema.clone();
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    // The CI files below keep the recorded response document (response v1 is unchanged).
+    let recorded_reply = recorded_reply.expect("the hub records v1 through the add-on");
 
     let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!(
         "check-{}",
@@ -145,7 +181,7 @@ async fn check_command_exits_by_verdict() {
             .as_nanos()
     ));
     std::fs::create_dir_all(&dir).unwrap();
-    let reply = write(&dir, "reply.json", &reply_v1());
+    let reply = write(&dir, "reply.json", &recorded_reply);
     let breaking = write(&dir, "breaking.json", &order_v2_breaking());
     let additive = write(&dir, "additive.json", &order_v2_additive());
     // A `$ref` the checker does not follow: cannot prove either way.
