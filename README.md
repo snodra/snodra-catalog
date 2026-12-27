@@ -68,10 +68,7 @@ services:
       timeout: 3s
       retries: 10
   snodra-catalog:
-    # Built from the release's tag; once the release's image step has run, use
-    # `image: snodra/snodra-catalog:0.3.0` instead.
-    build:
-      context: https://github.com/snodra/snodra-catalog.git#v0.2.0
+    image: snodra/snodra-catalog:0.3.0
     environment:
       SNODRA_SERVER_ADDRESS: static://snodra-server:7000
       SNODRA_CATALOG_DATABASE_URL: postgres://catalog:secret@catalog-db:5432/catalog
@@ -83,10 +80,8 @@ services:
         condition: service_healthy
 ```
 
-The image `snodra/snodra-catalog` is pushed to Docker Hub by the release's image step, which runs
-once the repository's Docker Hub secrets are set (see [Releases](#releases)); it is not there yet,
-so the compose file builds the image from the release's tag. Once a version's image is published,
-replace the `build:` with `image: snodra/snodra-catalog:<version>`.
+The image is on [Docker Hub](https://hub.docker.com/r/snodra/snodra-catalog) for amd64 and arm64. To build
+it from a release tag instead, replace `image:` with `build: https://github.com/snodra/snodra-catalog.git#v<version>`.
 
 Or the binary from a [release](https://github.com/snodra/snodra-catalog/releases) (Linux and Windows;
 macOS when a macOS runner was free, see [Releases](#releases)):
@@ -173,7 +168,7 @@ A GitHub Actions step (pin the release you want):
   env:
     SNODRA_SERVER_TOKEN: ${{ secrets.SNODRA_SERVER_TOKEN }}
   run: |
-    curl -fsSL https://github.com/snodra/snodra-catalog/releases/download/v0.2.0/snodra-catalog-v0.2.0-x86_64-unknown-linux-musl.tar.gz | tar xz
+    curl -fsSL https://github.com/snodra/snodra-catalog/releases/download/v0.3.0/snodra-catalog-v0.3.0-x86_64-unknown-linux-musl.tar.gz | tar xz
     ./snodra-catalog check --hub hub.example.com:7000 \
       --type orders.PlaceOrder --kind command \
       --payload-version 2 --schema schemas/orders.PlaceOrder.v2.json \
