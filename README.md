@@ -64,6 +64,11 @@ services:
     depends_on: [snodra-server, catalog-db]
 ```
 
+The image `snodra/snodra-catalog` is pushed to Docker Hub by the release's image step, which runs
+once the repository's Docker Hub secrets are set (see [Releases](#releases)). Until a version's
+image is there, build it from a checkout (`docker build -t snodra-catalog:local .`) and set the
+service's `image:` to `snodra-catalog:local`.
+
 Or the binary from a [release](https://github.com/snodra/snodra-catalog/releases) (Linux, macOS,
 Windows):
 
@@ -106,7 +111,7 @@ recorded history, before the service carrying it is deployed. It connects as the
 nothing.
 
 ```sh
-snodra-catalog check --hub hub.example.com:7000 --token "$SNODRA_SERVER_TOKEN" \
+snodra-catalog check --hub hub.example.com:7000 \
   --type orders.PlaceOrder --kind command \
   --payload-version 2 --schema schemas/orders.PlaceOrder.v2.json \
   --response-version 1 --response-schema schemas/orders.PlaceOrder.reply.v1.json
@@ -120,7 +125,7 @@ incompatible: command orders.PlaceOrder v2/1 (policy BACKWARD)
 | Argument | Meaning |
 |---|---|
 | `--hub` | the hub's gRPC address (`host:port`, `static://host:port`, `dns:///name:port`); default `SNODRA_SERVER_ADDRESS` |
-| `--token` | the hub token; default `SNODRA_SERVER_TOKEN` (or `SNODRA_SERVER_TOKEN_FILE`). TLS and OAuth2 come from the library's `SNODRA_SERVER_*` variables |
+| `--token` | the hub token. Prefer `SNODRA_SERVER_TOKEN` or `SNODRA_SERVER_TOKEN_FILE`, read by default: a command-line argument is visible to other processes on the machine. TLS and OAuth2 come from the library's `SNODRA_SERVER_*` variables |
 | `--type`, `--kind` | the message type and `command`, `query` or `event` |
 | `--payload-version`, `--schema` | the payload's version and its JSON Schema file |
 | `--response-version`, `--response-schema` | the response's version and file (commands and queries; an event has none) |
