@@ -1098,3 +1098,338 @@ async fn concurrent_admin_commands_audit_each_others_state() {
         }
     }
 }
+
+/// A record of `contracts` the hub accepted with `verdict` for each (`None`: unchecked).
+fn judged(
+    hub: &str,
+    contracts: Vec<snodra_catalog::messages::ContractDoc>,
+    verdict: Option<Verdict>,
+) -> snodra_catalog::messages::Record {
+    let mut r = record(hub, contracts);
+    match verdict {
+        Some(v) => r.verdicts = r.contracts.iter().map(|_| v).collect(),
+        None => {
+            r.verdicts.clear();
+            r.unchecked = true;
+        }
+    }
+    r
+}
+
+#[tokio::test]
+async fn a_breaking_version_accepted_unchecked_answers_its_verdict_until_accepted() {
+    let db = db().await;
+    let store = store_on(&db, Enforcement::Refuse).await;
+    let v1 = doc(
+        command("orders.PlaceOrder", 1, 1),
+        order_v1(),
+        Some(reply_v1()),
+    );
+    let v2 = doc(
+        command("orders.PlaceOrder", 2, 1),
+        order_v2_breaking(),
+        Some(reply_v1()),
+    );
+    store
+        .record(judged("hub-a", vec![v1], Some(Verdict::New)))
+        .await
+        .unwrap();
+    // v2 registered while the add-on was away: recorded unchecked.
+    store
+        .record(judged("hub-a", vec![v2.clone()], None))
+        .await
+        .unwrap();
+    // A check of the same v2 compares it with v1 now: still incompatible, not compatible.
+    let unchecked = store.check(std::slice::from_ref(&v2)).await.unwrap();
+    assert_eq!(
+        unchecked.results[0].verdict,
+        Verdict::Incompatible,
+        "{unchecked:?}"
+    );
+    // The late check found it incompatible: the hub records the verdict.
+    let mut late = judged("hub-a", vec![v2.clone()], Some(Verdict::Incompatible));
+    late.reasons = vec![vec![
+        "payload v2: /properties/total: required by the reader, absent from the writer".into(),
+    ]];
+    store.record(late).await.unwrap();
+    // A new pod with the same v2 under refuse: still incompatible, with the stored reasons.
+    let again = store.check(std::slice::from_ref(&v2)).await.unwrap();
+    let r = &again.results[0];
+    assert_eq!(r.verdict, Verdict::Incompatible, "{r:?}");
+    assert!(
+        r.reasons.iter().any(|x| x.contains("/properties/total")),
+        "{r:?}"
+    );
+    assert!(
+        r.reasons.iter().any(|x| x.contains("not accepted yet")),
+        "{r:?}"
+    );
+    // A later record with a better verdict never downgrades it.
+    store
+        .record(judged("hub-b", vec![v2.clone()], Some(Verdict::Compatible)))
+        .await
+        .unwrap();
+    assert_eq!(
+        store
+            .check(std::slice::from_ref(&v2))
+            .await
+            .unwrap()
+            .results[0]
+            .verdict,
+        Verdict::Incompatible
+    );
+    // Accept needs an actor and a recorded contract.
+    let refused = store
+        .accept(snodra_catalog::messages::Accept {
+            contract: v2.contract.clone(),
+            actor: None,
+            hub_id: None,
+        })
+        .await
+        .unwrap_err();
+    assert!(matches!(refused, StoreError::Invalid(_)));
+    let unknown = store
+        .accept(snodra_catalog::messages::Accept {
+            contract: command("orders.PlaceOrder", 9, 1),
+            actor: Some("ops".into()),
+            hub_id: None,
+        })
+        .await
+        .unwrap_err();
+    assert!(matches!(unknown, StoreError::Invalid(_)), "{unknown:?}");
+    store
+        .accept(snodra_catalog::messages::Accept {
+            contract: v2.contract.clone(),
+            actor: Some("ops".into()),
+            hub_id: Some("hub-a".into()),
+        })
+        .await
+        .unwrap();
+    let accepted = store.check(std::slice::from_ref(&v2)).await.unwrap();
+    assert_eq!(
+        accepted.results[0].verdict,
+        Verdict::Compatible,
+        "{accepted:?}"
+    );
+    let audit = store.audit(Audit::default()).await.unwrap();
+    let entry = &audit.entries[0];
+    assert_eq!(entry.action, "accepted");
+    assert_eq!(entry.actor.as_deref(), Some("ops"));
+    assert_eq!(entry.subject, json!(v2.contract));
+    assert_eq!(entry.detail["documents"][0]["verdict"], "incompatible");
+}
+
+#[tokio::test]
+async fn a_late_verdict_on_one_line_stays_on_that_line() {
+    let db = db().await;
+    let store = store_on(&db, Enforcement::Refuse).await;
+    let v1 = doc(
+        command("orders.PlaceOrder", 1, 1),
+        order_v1(),
+        Some(reply_v1()),
+    );
+    store
+        .record(judged("hub-a", vec![v1], Some(Verdict::New)))
+        .await
+        .unwrap();
+    let v2 = doc(
+        command("orders.PlaceOrder", 2, 1),
+        order_v2_breaking(),
+        Some(reply_v1()),
+    );
+    let mut r = judged("hub-a", vec![v2], Some(Verdict::Incompatible));
+    r.reasons = vec![vec!["payload v2: /properties/total: required".into()]];
+    store.record(r).await.unwrap();
+    // The response v1 the breaking contract shares is not held against another contract.
+    let other = doc(
+        command("orders.PlaceOrder", 1, 1),
+        order_v1(),
+        Some(reply_v1()),
+    );
+    assert_eq!(
+        store.check(&[other]).await.unwrap().results[0].verdict,
+        Verdict::Compatible
+    );
+    let history = store.history(History::default()).await.unwrap();
+    let v2 = history
+        .versions
+        .iter()
+        .find(|v| v.contract.payload_version == 2)
+        .unwrap();
+    assert_eq!(v2.pending.as_deref(), Some("incompatible"));
+    let v1 = history
+        .versions
+        .iter()
+        .find(|v| v.contract.payload_version == 1)
+        .unwrap();
+    assert_eq!(v1.pending, None);
+}
+
+#[tokio::test]
+async fn two_hubs_recording_different_documents_for_one_version_are_a_conflict() {
+    let db = db().await;
+    let store = store_on(&db, Enforcement::Warn).await;
+    let c = command("orders.PlaceOrder", 2, 1);
+    let first = doc(c.clone(), order_v2_additive(), Some(reply_v1()));
+    let second = doc(c.clone(), order_v2_breaking(), Some(reply_v1()));
+    let answer = store
+        .record(judged("hub-a", vec![first.clone()], Some(Verdict::New)))
+        .await
+        .unwrap();
+    assert!(answer.conflicts.is_empty());
+    let answer = store
+        .record(judged("hub-b", vec![second.clone()], Some(Verdict::New)))
+        .await
+        .unwrap();
+    assert_eq!(answer.conflicts.len(), 1, "{answer:?}");
+    let conflict = &answer.conflicts[0];
+    assert_eq!((conflict.role.as_str(), conflict.version), ("payload", 2));
+    assert_eq!(conflict.recorded_hash, schema_hash(&order_v2_additive()));
+    assert_eq!(conflict.hash, schema_hash(&order_v2_breaking()));
+    // Audited once, with both hashes, however often it is recorded again.
+    store
+        .record(judged("hub-b", vec![second.clone()], Some(Verdict::New)))
+        .await
+        .unwrap();
+    let audit = store.audit(Audit::default()).await.unwrap();
+    let changed: Vec<_> = audit
+        .entries
+        .iter()
+        .filter(|e| e.action == "content-changed")
+        .collect();
+    assert_eq!(changed.len(), 1, "{changed:?}");
+    assert_eq!(changed[0].hub_id.as_deref(), Some("hub-b"));
+    assert_eq!(
+        changed[0].detail["recordedHash"],
+        schema_hash(&order_v2_additive())
+    );
+    assert_eq!(changed[0].detail["hash"], schema_hash(&order_v2_breaking()));
+    // Either content now answers content-changed; History shows the conflict.
+    for d in [&first, &second] {
+        let r = store.check(std::slice::from_ref(d)).await.unwrap();
+        assert_eq!(r.results[0].verdict, Verdict::ContentChanged, "{r:?}");
+    }
+    let history = store.history(History::default()).await.unwrap();
+    assert!(history.versions[0].conflicted);
+    // Accepted: both contents answer compatible.
+    store
+        .accept(snodra_catalog::messages::Accept {
+            contract: c,
+            actor: Some("ops".into()),
+            hub_id: None,
+        })
+        .await
+        .unwrap();
+    for d in [&first, &second] {
+        let r = store.check(std::slice::from_ref(d)).await.unwrap();
+        assert_eq!(r.results[0].verdict, Verdict::Compatible, "{r:?}");
+    }
+    assert!(!store.history(History::default()).await.unwrap().versions[0].conflicted);
+}
+
+#[tokio::test]
+async fn a_stable_instance_registering_other_documents_is_audited_again() {
+    let db = db().await;
+    let store = store_on(&db, Enforcement::Warn).await;
+    let c = command("orders.PlaceOrder", 2, 1);
+    store
+        .record(judged(
+            "hub-a",
+            vec![doc(
+                command("orders.PlaceOrder", 1, 1),
+                order_v1(),
+                Some(reply_v1()),
+            )],
+            Some(Verdict::New),
+        ))
+        .await
+        .unwrap();
+    store
+        .record(judged(
+            "hub-a",
+            vec![doc(c.clone(), order_v2_additive(), Some(reply_v1()))],
+            Some(Verdict::Compatible),
+        ))
+        .await
+        .unwrap();
+    // The same instance id comes back with a breaking v2, warned.
+    store
+        .record(judged(
+            "hub-a",
+            vec![doc(c.clone(), order_v2_breaking(), Some(reply_v1()))],
+            Some(Verdict::ContentChanged),
+        ))
+        .await
+        .unwrap();
+    // The same again: no new entry.
+    store
+        .record(judged(
+            "hub-b",
+            vec![doc(c.clone(), order_v2_breaking(), Some(reply_v1()))],
+            Some(Verdict::ContentChanged),
+        ))
+        .await
+        .unwrap();
+    let audit = store.audit(Audit::default()).await.unwrap();
+    let registered: Vec<_> = audit
+        .entries
+        .iter()
+        .filter(|e| e.action == "registered" && e.subject == json!(c))
+        .collect();
+    assert_eq!(registered.len(), 2, "{registered:?}");
+    assert_eq!(registered[0].detail["verdict"], "content-changed");
+}
+
+#[tokio::test]
+async fn oversize_and_deep_schemas_are_refused() {
+    let db = db().await;
+    let store = store_on(&db, Enforcement::Warn).await;
+    let big = object(
+        json!({"id": {"type": "string", "description": "x".repeat(70 * 1024)}}),
+        &["id"],
+    );
+    let err = store
+        .check(&[doc(
+            command("orders.PlaceOrder", 1, 1),
+            big,
+            Some(reply_v1()),
+        )])
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&err, StoreError::Invalid(m) if m.contains("65536 bytes")),
+        "{err:?}"
+    );
+    let mut deep = json!({"type": "string"});
+    for _ in 0..120 {
+        deep = json!({"type": "object", "properties": {"a": deep}});
+    }
+    let err = store
+        .check(&[doc(
+            command("orders.PlaceOrder", 1, 1),
+            order_v1(),
+            Some(deep),
+        )])
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&err, StoreError::Invalid(m) if m.contains("100 levels")),
+        "{err:?}"
+    );
+}
+
+#[tokio::test]
+async fn the_lifecycle_answer_is_capped() {
+    let db = db().await;
+    let store = store_on(&db, Enforcement::Warn).await;
+    sqlx::query(
+        "INSERT INTO catalog_lifecycle (type, kind, payload_version, response_version, state, updated_at) \
+         SELECT 't' || n, 'event', 1, 0, 'deprecated', now() FROM generate_series(1, 50001) AS n",
+    )
+    .execute(store.pool())
+    .await
+    .unwrap();
+    let answer = store.lifecycle().await.unwrap();
+    assert!(answer.truncated);
+    assert_eq!(answer.entries.len(), 50_000);
+}

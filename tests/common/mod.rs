@@ -105,6 +105,7 @@ pub fn record(hub: &str, contracts: Vec<ContractDoc>) -> Record {
         at: at("2026-12-01T10:00:00Z"),
         contracts,
         verdicts,
+        reasons: Vec::new(),
         unchecked: false,
     }
 }

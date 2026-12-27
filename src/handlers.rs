@@ -13,7 +13,7 @@ use std::future::Future;
 use snodra_messaging::{MessageContext, MessagingError, SnodraMessagingBuilder};
 
 use crate::messages::{
-    Audit, Check, Deprecate, History, Lifecycle, Record, Retire, SetPolicy, Undeprecate,
+    Accept, Audit, Check, Deprecate, History, Lifecycle, Record, Retire, SetPolicy, Undeprecate,
 };
 use crate::store::{Store, StoreError};
 
@@ -26,8 +26,8 @@ pub const UNAVAILABLE_DETAILS: &[u8] = br#"{"code":"UNAVAILABLE"}"#;
 const MAX_LOGGED: usize = 128;
 
 /// Every reserved type: the queries `Check`, `History`, `Lifecycle`, `Audit` and the commands
-/// `Record`, `SetPolicy`, `Deprecate`, `Undeprecate`, `Retire`.
-pub const TYPES: [&str; 9] = [
+/// `Record`, `SetPolicy`, `Deprecate`, `Undeprecate`, `Retire`, `Accept`.
+pub const TYPES: [&str; 10] = [
     "snodra.catalog.Check",
     "snodra.catalog.History",
     "snodra.catalog.Lifecycle",
@@ -37,6 +37,7 @@ pub const TYPES: [&str; 9] = [
     "snodra.catalog.Deprecate",
     "snodra.catalog.Undeprecate",
     "snodra.catalog.Retire",
+    "snodra.catalog.Accept",
 ];
 
 fn clip(s: &str) -> String {
@@ -99,7 +100,8 @@ where
 pub fn handlers(builder: SnodraMessagingBuilder, store: Store) -> SnodraMessagingBuilder {
     let (check, history, lifecycle, audit) =
         (store.clone(), store.clone(), store.clone(), store.clone());
-    let (record, policy, deprecate, undeprecate, retire) = (
+    let (record, policy, deprecate, undeprecate, retire, accept) = (
+        store.clone(),
         store.clone(),
         store.clone(),
         store.clone(),
@@ -153,6 +155,11 @@ pub fn handlers(builder: SnodraMessagingBuilder, store: Store) -> SnodraMessagin
         .command_handler::<Retire, _, _>(move |request, ctx| {
             run(&retire, "retire", ctx, |s| async move {
                 s.retire(request).await
+            })
+        })
+        .command_handler::<Accept, _, _>(move |request, ctx| {
+            run(&accept, "accept", ctx, |s| async move {
+                s.accept(request).await
             })
         })
 }

@@ -5,7 +5,7 @@
 //! | Type | Kind | Request | Answer |
 //! |---|---|---|---|
 //! | `snodra.catalog.Check` | query | [`Check`] | [`CheckAnswer`] |
-//! | `snodra.catalog.Record` | command | [`Record`] | `{}` |
+//! | `snodra.catalog.Record` | command | [`Record`] | [`RecordAnswer`] |
 //! | `snodra.catalog.History` | query | [`History`] | [`HistoryAnswer`] |
 //! | `snodra.catalog.Lifecycle` | query | [`Lifecycle`] | [`LifecycleAnswer`] |
 //! | `snodra.catalog.Audit` | query | [`Audit`] | [`AuditAnswer`] |
@@ -13,6 +13,7 @@
 //! | `snodra.catalog.Deprecate` | command | [`Deprecate`] | `{}` |
 //! | `snodra.catalog.Undeprecate` | command | [`Undeprecate`] | `{}` |
 //! | `snodra.catalog.Retire` | command | [`Retire`] | `{}` |
+//! | `snodra.catalog.Accept` | command | [`Accept`] | `{}` |
 
 use std::fmt;
 
@@ -213,9 +214,13 @@ pub struct CheckResult {
 // --- Record --------------------------------------------------------------------------------
 
 /// `snodra.catalog.Record` (command, sent by the hubs only): the contracts of a registration a hub
-/// accepted, with the verdict of each (empty when `unchecked`). Every hub that saw the
-/// registration records it; the add-on keeps one version row and one `registered` audit entry
-/// per contract and instance.
+/// accepted, with the verdict of each (empty when `unchecked`) and, optionally, the reasons of
+/// each verdict. Every hub that saw the registration records it; the add-on keeps one version row
+/// and one `registered` audit entry per contract, instance, documents and verdict.
+///
+/// Each recorded document keeps the verdict it was recorded with: a breaking one (`incompatible`,
+/// `content-changed`) keeps answering until an admin accepts the contract ([`Accept`]); an
+/// unchecked one is compared again at every check until a record brings its verdict.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, MessageSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct Record {
@@ -224,12 +229,42 @@ pub struct Record {
     pub contracts: Vec<ContractDoc>,
     #[serde(default)]
     pub verdicts: Vec<Verdict>,
+    /// One list per contract, or empty. At most [`MAX_REASONS`] per contract are kept.
+    #[serde(default)]
+    pub reasons: Vec<Vec<String>>,
     #[serde(default)]
     pub unchecked: bool,
 }
 message_type!(Record, "snodra.catalog.Record");
 impl Command for Record {
-    type Reply = ();
+    type Reply = RecordAnswer;
+}
+
+/// The reasons of one verdict the add-on keeps.
+pub const MAX_REASONS: usize = 32;
+
+/// The answer of a `Record`: the documents whose version was already recorded with another
+/// content (each is audited `content-changed`; the first content stays on the line).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, MessageSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct RecordAnswer {
+    #[serde(default)]
+    pub conflicts: Vec<RecordConflict>,
+}
+
+/// A document recorded for a version that holds another content.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, MessageSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct RecordConflict {
+    #[serde(rename = "type")]
+    pub type_name: String,
+    /// `payload`, `response` or `event`.
+    pub role: String,
+    pub version: u32,
+    /// The hash of the content on the line.
+    pub recorded_hash: String,
+    /// The hash of the content this record brought.
+    pub hash: String,
 }
 
 // --- History -------------------------------------------------------------------------------
@@ -273,6 +308,13 @@ pub struct VersionEntry {
     pub first_seen: DateTime<Utc>,
     pub last_seen: DateTime<Utc>,
     pub services: Vec<String>,
+    /// The worst verdict a document of the contract was recorded with and that no admin accepted
+    /// (`incompatible`, `content-changed`), or `unchecked`; absent when there is none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending: Option<String>,
+    /// Another content was recorded for one of its document versions and not accepted yet.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub conflicted: bool,
 }
 
 // --- Lifecycle -----------------------------------------------------------------------------
@@ -293,7 +335,14 @@ pub struct LifecycleAnswer {
     pub policies: Vec<TypePolicy>,
     /// When the answer was read: a deprecated entry whose `retireAt` is before it is retired.
     pub at: DateTime<Utc>,
+    /// More than [`MAX_LIFECYCLE`] contracts are not active, or more than [`MAX_LIFECYCLE`] types
+    /// have a policy: the answer holds the first ones in key order only.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub truncated: bool,
 }
+
+/// The most entries (and, apart, policies) one `Lifecycle` answer holds.
+pub const MAX_LIFECYCLE: usize = 50_000;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, MessageSchema)]
 #[serde(rename_all = "camelCase")]
@@ -339,8 +388,9 @@ pub struct AuditAnswer {
     pub next: Option<i64>,
 }
 
-/// One audit entry. `action` is `registered`, `policy-set`, `deprecated`, `undeprecated` or
-/// `retired`; `subject` a [`ContractRef`] or `{type}` (a policy); `actor` the admin (absent on
+/// One audit entry. `action` is `registered`, `content-changed` (a record brought another content
+/// for a recorded version; `detail` holds both hashes), `policy-set`, `deprecated`,
+/// `undeprecated`, `retired` or `accepted`; `subject` a [`ContractRef`] or `{type}` (a policy); `actor` the admin (absent on
 /// a registration), `hubId` the hub that sent it.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, MessageSchema)]
 #[serde(rename_all = "camelCase")]
@@ -421,6 +471,23 @@ pub struct Retire {
 }
 message_type!(Retire, "snodra.catalog.Retire");
 impl Command for Retire {
+    type Reply = ();
+}
+
+/// `snodra.catalog.Accept` (command, admins): the documents of the contract recorded with a
+/// breaking verdict (or unchecked), and the other contents recorded for its versions, are
+/// accepted: from now on its recorded documents answer `compatible`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, MessageSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct Accept {
+    pub contract: ContractRef,
+    #[serde(default)]
+    pub actor: Option<String>,
+    #[serde(default)]
+    pub hub_id: Option<String>,
+}
+message_type!(Accept, "snodra.catalog.Accept");
+impl Command for Accept {
     type Reply = ();
 }
 
