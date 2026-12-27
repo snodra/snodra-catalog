@@ -56,7 +56,7 @@ jobs:
   test:
     runs-on: ubuntu-latest
     env:
-      SNODRA_SERVER_IMAGE: snodra/snodra-server:${{ vars.SNODRA_SERVER_VERSION || '0.12.2' }}
+      SNODRA_SERVER_IMAGE: snodra/snodra-server:${{ vars.SNODRA_SERVER_VERSION || '0.13.0' }}
       # Only whether the Docker Hub secrets are set, never their values.
       HAS_DOCKERHUB: ${{ secrets.DOCKERHUB_USERNAME != '' && secrets.DOCKERHUB_TOKEN != '' }}
     steps:
