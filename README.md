@@ -69,7 +69,7 @@ services:
       retries: 10
   snodra-catalog:
     # Built from the release's tag; once the release's image step has run, use
-    # `image: snodra/snodra-catalog:0.2.0` instead.
+    # `image: snodra/snodra-catalog:0.3.0` instead.
     build:
       context: https://github.com/snodra/snodra-catalog.git#v0.2.0
     environment:

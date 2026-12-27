@@ -1,6 +1,6 @@
 [package]
 name = "snodra-catalog"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 rust-version = "1.99"
 description = "Snodra Server's schema catalogue add-on: contract history, compatibility policies, deprecation, retirement and audit"
