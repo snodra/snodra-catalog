@@ -148,6 +148,17 @@ async fn check_command_exits_by_verdict() {
     let reply = write(&dir, "reply.json", &reply_v1());
     let breaking = write(&dir, "breaking.json", &order_v2_breaking());
     let additive = write(&dir, "additive.json", &order_v2_additive());
+    // A `$ref` the checker does not follow: cannot prove either way.
+    let unprovable = write(
+        &dir,
+        "unprovable.json",
+        &serde_json::json!({
+            "type": "object",
+            "properties": {"id": {"type": "string"}, "note": {"$ref": "#/$defs/note"}},
+            "required": ["id"],
+            "$defs": {"note": {"type": "string"}},
+        }),
+    );
 
     let out = check(command_args(&hub, 2, &breaking, &reply)).await;
     assert_eq!(out.status.code(), Some(1), "{}", text(&out));
@@ -163,6 +174,24 @@ async fn check_command_exits_by_verdict() {
     assert_eq!(out.status.code(), Some(0), "{}", text(&out));
     assert!(
         String::from_utf8_lossy(&out.stdout).starts_with("compatible: command orders.PlaceOrder"),
+        "{}",
+        text(&out)
+    );
+
+    // cannot-prove passes, unless --strict.
+    let out = check(command_args(&hub, 2, &unprovable, &reply)).await;
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out));
+    assert!(
+        String::from_utf8_lossy(&out.stdout).starts_with("cannot-prove: command orders.PlaceOrder"),
+        "{}",
+        text(&out)
+    );
+    let mut strict = command_args(&hub, 2, &unprovable, &reply);
+    strict.push("--strict".into());
+    let out = check(strict).await;
+    assert_eq!(out.status.code(), Some(1), "{}", text(&out));
+    assert!(
+        String::from_utf8_lossy(&out.stdout).starts_with("cannot-prove: "),
         "{}",
         text(&out)
     );
