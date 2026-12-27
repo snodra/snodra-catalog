@@ -11,7 +11,11 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use snodra_catalog::proto::catalog_client::CatalogClient;
-use snodra_catalog::proto::{ContractKind, GetEventCatalogRequest, ListCatalogRequest};
+use snodra_catalog::proto::hub_client::HubClient;
+use snodra_catalog::proto::{
+    ClientMessage, ContractKind, GetEventCatalogRequest, ListCatalogRequest, MessageContract,
+    Register, client_message,
+};
 use snodra_messaging::testing::InMemoryStores;
 use snodra_messaging::{Command, Config, Event, Query, SnodraMessaging, message_type};
 use testcontainers::core::{IntoContainerPort, WaitFor};
@@ -318,6 +322,79 @@ async fn export_writes_the_live_catalogue() {
     service.shutdown().await;
     let _ = std::fs::remove_dir_all(&out);
     let _ = std::fs::remove_dir_all(&only);
+}
+
+/// Registers `count` commands `big.<session>.N`, each with two ~50 KB schemas, on a raw session;
+/// the returned sender keeps the session open.
+async fn register_big(
+    hub: &str,
+    session: u32,
+    count: u32,
+) -> tokio::sync::mpsc::Sender<ClientMessage> {
+    let channel = tonic::transport::Endpoint::from_shared(format!("http://{hub}"))
+        .unwrap()
+        .connect()
+        .await
+        .unwrap();
+    let (tx, rx) = tokio::sync::mpsc::channel(4);
+    let filler = "x".repeat(50 * 1024);
+    let types: Vec<String> = (0..count)
+        .map(|n| format!("big.s{session}.Do{n}"))
+        .collect();
+    let schema =
+        |n: &str| format!(r#"{{"description":"{n} {filler}","type":"object"}}"#).into_bytes();
+    let contracts = types
+        .iter()
+        .map(|t| MessageContract {
+            r#type: t.clone(),
+            kind: ContractKind::Command as i32,
+            payload_version: 1,
+            response_version: 1,
+            payload_schema: schema(t),
+            response_schema: schema(&format!("{t} reply")),
+            ..MessageContract::default()
+        })
+        .collect();
+    tx.send(ClientMessage {
+        message: Some(client_message::Message::Register(Register {
+            service_name: format!("big-service-{session}"),
+            instance_id: format!("big-{session}"),
+            command_types: types,
+            contracts,
+            client_version: "export-test/1.0".into(),
+            initial_permits: 1,
+            ..Register::default()
+        })),
+    })
+    .await
+    .unwrap();
+    let mut stream = HubClient::new(channel)
+        .connect(tokio_stream::wrappers::ReceiverStream::new(rx))
+        .await
+        .unwrap()
+        .into_inner();
+    // The first answer is the RegisterAck.
+    stream.message().await.unwrap().expect("a RegisterAck");
+    tokio::spawn(async move { while let Ok(Some(_)) = stream.message().await {} });
+    tx
+}
+
+#[tokio::test]
+async fn export_reads_a_catalogue_over_4_mib() {
+    let (hub, _container) = hub(&[]).await;
+    // Three sessions of 25 contracts of ~100 KB each: ~7.5 MB in one List answer, each Register
+    // under the hub's own 4 MiB limit.
+    let mut sessions = Vec::new();
+    for session in 0..3 {
+        sessions.push(register_big(&hub, session, 25).await);
+    }
+    let out = out_dir("export-big");
+    let run = export(&["--hub", &hub, "--out", out.to_str().unwrap()]).await;
+    assert_eq!(run.status.code(), Some(0), "{}", text(&run));
+    let index = read_json(&out.join("index.json"));
+    assert_eq!(index.as_array().unwrap().len(), 75);
+    drop(sessions);
+    let _ = std::fs::remove_dir_all(&out);
 }
 
 #[tokio::test]

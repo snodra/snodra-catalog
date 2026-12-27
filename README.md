@@ -211,7 +211,7 @@ contracts/
 | `--hub` | the hub's gRPC address (`host:port`, `static://host:port`, `dns:///name:port`; the first hub of a list); default `SNODRA_SERVER_ADDRESS` |
 | `--out` | the directory to write; it must be new or empty |
 | `--type` | export only this type; repeat it for several. Each must be live |
-| `--events` | write the live event contracts too, under `events/` |
+| `--events` | write the live event contracts too, under `events/`. Needs Snodra Server 0.15.0 or later: an older hub answers with no events, without an error |
 | `--format` | `json-schema`, the only format |
 | `--token` | the hub token. Prefer `SNODRA_SERVER_TOKEN` or `SNODRA_SERVER_TOKEN_FILE`, read by default: a command-line argument is visible to other processes on the machine |
 
@@ -244,10 +244,13 @@ the document has none. `index.json` lists one row per contract:
 
 `override` says the documents are checked-in overrides rather than library-generated; the hashes
 are the SHA-256 of the canonical documents, as the hub's dashboard and `Catalog` service show them. A
-type name is its directory name when it matches `^[A-Za-z0-9_.-]{1,200}$` (and is not `.`, `..`,
-`events`, `index.json`, or a name another type differs from only in letter case); any other name
-becomes `sha256-<hex of the name>`: read `files` in the index rather than guessing paths. Nothing is
-ever written outside `--out`.
+type name is its directory name when it matches `^[A-Za-z0-9_.-]{1,200}$` and is safe on Linux,
+macOS and Windows: not `.`, `..`, `events` or `index.json` in any letter case, not a Windows device
+name before its first `.` (`CON`, `PRN`, `AUX`, `NUL`, `COM1`–`COM9`, `LPT1`–`LPT9`, any case), not
+ending in `.` or a space, not starting with `sha256-`, and not a name another type differs from only
+in letter case. Any other name becomes `sha256-<hex of the name>`: read `files` in the index rather
+than guessing paths. Nothing is ever written outside `--out`, and a failed export leaves nothing: the
+files go into a temporary sibling `<out>.tmp-<pid>`, renamed to `--out` once complete.
 
 | Exit | When |
 |---|---|

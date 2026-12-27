@@ -3100,6 +3100,7 @@ dependencies = [
  "testcontainers",
  "testcontainers-modules",
  "tokio",
+ "tokio-stream",
  "tokio-util",
  "tonic",
  "tonic-health",

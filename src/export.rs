@@ -12,13 +12,16 @@
 //!
 //! Each file is the hub's canonical document with `$id` set to `snodra:<type>:<kind>:v<payload>`
 //! (`…:r<response>` for a response) and `title` set to the type name when it has none. A type
-//! name is the directory name as given when it matches `^[A-Za-z0-9_.-]{1,200}$`, is not `.`,
-//! `..`, `events` or `index.json`, and no other type name differs from it only in letter case;
-//! any other name becomes `sha256-<hex of the name>`, and `files` in the index tells which. No
-//! path is ever built from anything else, so nothing is written outside `--out`.
+//! name is the directory name as given when it matches `^[A-Za-z0-9_.-]{1,200}$` and is safe on
+//! every file system: not `.`, `..`, `events` or `index.json` in any case, no Windows device stem
+//! (`CON`, `PRN`, `AUX`, `NUL`, `COM1`-`COM9`, `LPT1`-`LPT9` before the first `.`, any case), no
+//! trailing `.` or space, no `sha256-` prefix (any case), and no other type name differs from it
+//! only in letter case. Any other name becomes `sha256-<hex of the name>`, and `files` in the index
+//! tells which. No path is ever built from anything else, so nothing is written outside `--out`.
 //!
 //! Nothing is written unless the whole catalogue was read and every document parsed, and `--out`
-//! must be new or empty. A hub with the catalogue off writes nothing and exits [`EXIT_ERROR`].
+//! must be new or empty. The files go into `<out>.tmp-<pid>` first, renamed into place at the
+//! end; a failure removes it, so a failed export leaves nothing. A hub with the catalogue off writes nothing and exits [`EXIT_ERROR`].
 //! The connection uses the library's hub settings (`SNODRA_SERVER_ADDRESS`, `SNODRA_SERVER_TOKEN`
 //! or `_FILE`, TLS, mTLS, OAuth2 variables); `--hub` and `--token` override the address and the
 //! token. Prefer the token variables: an argument is visible to other processes.
@@ -54,10 +57,20 @@ pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 pub const ANSWER_TIMEOUT: Duration = Duration::from_secs(15);
 /// What the command says about a hub whose catalogue is off.
 pub const CATALOGUE_OFF: &str = "the catalogue is off on this hub";
+/// The largest answer the command reads: a whole catalogue in one `List` (tonic's default, 4 MiB,
+/// is a few dozen contracts at the hub's 64 KiB schema limit).
+pub const MAX_ANSWER_BYTES: usize = 256 * 1024 * 1024;
 /// The longest type name written as given.
 const MAX_NAME: usize = 200;
-/// Top-level names the layout itself uses.
+/// Names the layout itself uses, compared without regard to letter case.
 const RESERVED: [&str; 4] = [".", "..", "events", "index.json"];
+/// The prefix of a hashed name: a type name starting with it (any case) is hashed too.
+const HASHED: &str = "sha256-";
+/// Windows device names: a file whose stem (before the first `.`) is one of them, in any case,
+/// cannot be created there.
+const DEVICES: [&str; 4] = ["con", "prn", "aux", "nul"];
+/// Windows device names followed by a digit 1-9.
+const NUMBERED_DEVICES: [&str; 2] = ["com", "lpt"];
 
 pub const USAGE: &str =
     "usage: snodra-catalog export --hub <address> --out <dir> [--type <name>]... \
@@ -117,18 +130,28 @@ pub fn parse(args: &[String]) -> Result<ExportArgs, String> {
 /// The directory name of `type_name`: as given when safe (see the module docs), else
 /// `sha256-<hex>`. `clashes` holds the lowercased names two or more types share.
 pub fn file_name(type_name: &str, clashes: &[String]) -> String {
+    let lower = type_name.to_ascii_lowercase();
+    let stem = lower.split('.').next().unwrap_or_default();
+    let device = DEVICES.contains(&stem)
+        || NUMBERED_DEVICES.iter().any(|d| {
+            stem.strip_prefix(d)
+                .is_some_and(|n| n.len() == 1 && matches!(n.as_bytes()[0], b'1'..=b'9'))
+        });
     let safe = (1..=MAX_NAME).contains(&type_name.len())
         && type_name
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
-        && !RESERVED.contains(&type_name)
-        && !clashes.contains(&type_name.to_ascii_lowercase());
+        && !type_name.ends_with(['.', ' '])
+        && !RESERVED.contains(&lower.as_str())
+        && !lower.starts_with(HASHED)
+        && !device
+        && !clashes.contains(&lower);
     if safe {
         type_name.to_string()
     } else {
         let digest = Sha256::digest(type_name.as_bytes());
         let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
-        format!("sha256-{hex}")
+        format!("{HASHED}{hex}")
     }
 }
 
@@ -303,18 +326,69 @@ pub fn check_out(out: &Path) -> Result<(), String> {
     }
 }
 
-/// Writes `plan` under `out` (created when missing).
+/// Writes `plan` under `out`: into the temporary sibling `<out>.tmp-<pid>` first, then renamed
+/// into place (an empty `out` is removed just before), so a failed export leaves nothing: the
+/// temporary directory, and any parent directory created for it, is removed on failure.
 pub fn write(out: &Path, plan: &Plan) -> Result<(), String> {
+    let name = out
+        .file_name()
+        .ok_or_else(|| format!("{} does not name a directory", out.display()))?;
+    let parent = match out.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
+        _ => PathBuf::from("."),
+    };
+    let mut temp_name = name.to_os_string();
+    temp_name.push(format!(".tmp-{}", std::process::id()));
+    let temp = parent.join(temp_name);
+    if temp.exists() {
+        return Err(format!(
+            "{} exists (left by an earlier export?): remove it and export again",
+            temp.display()
+        ));
+    }
+    // The highest missing ancestor of the temporary directory: what a failure removes.
+    let mut created = temp.clone();
+    while let Some(up) = created
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty() && !p.exists())
+    {
+        created = up.to_path_buf();
+    }
+    let result = write_into(&temp, plan).and_then(|()| {
+        match std::fs::remove_dir(out) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(format!(
+                    "cannot replace {} (it must be new or empty): {e}",
+                    out.display()
+                ));
+            }
+        }
+        std::fs::rename(&temp, out)
+            .map_err(|e| format!("cannot move the export into {}: {e}", out.display()))
+    });
+    if result.is_err() {
+        let _ = std::fs::remove_dir_all(&created);
+    }
+    result
+}
+
+/// Writes `plan` into `dir`, which must not exist.
+fn write_into(dir: &Path, plan: &Plan) -> Result<(), String> {
     let fail = |path: &Path, e: std::io::Error| format!("cannot write {}: {e}", path.display());
-    std::fs::create_dir_all(out).map_err(|e| fail(out, e))?;
+    if let Some(parent) = dir.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent).map_err(|e| fail(parent, e))?;
+    }
+    std::fs::create_dir(dir).map_err(|e| fail(dir, e))?;
     for (relative, bytes) in &plan.files {
-        let path = out.join(relative);
+        let path = dir.join(relative);
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent).map_err(|e| fail(parent, e))?;
         }
         std::fs::write(&path, bytes).map_err(|e| fail(&path, e))?;
     }
-    let path = out.join("index.json");
+    let path = dir.join("index.json");
     let mut bytes = serde_json::to_vec_pretty(&plan.index).expect("a JSON value serialises");
     bytes.push(b'\n');
     std::fs::write(&path, bytes).map_err(|e| fail(&path, e))
@@ -434,7 +508,8 @@ async fn read_catalogue(config: &Config, target: &str) -> Result<ListCatalogResp
                     .insert("authorization", header.clone());
             }
             Ok(request)
-        });
+        })
+        .max_decoding_message_size(MAX_ANSWER_BYTES);
     let list = client
         .list(ListCatalogRequest {
             include_events: true,
@@ -643,6 +718,44 @@ mod tests {
                     .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
             );
         }
+        // Windows and case-insensitive file systems: reserved names in any case, device stems,
+        // a trailing dot or space, and the hashed prefix itself.
+        for unsafe_name in [
+            "EVENTS",
+            "Index.JSON",
+            "con",
+            "CON",
+            "Con.Orders",
+            "prn.x",
+            "aux",
+            "NUL.txt",
+            "com1",
+            "COM9.Place",
+            "lpt3",
+            "Lpt1.a.b",
+            "orders.",
+            "orders ",
+            "sha256-abc",
+            "SHA256-0000",
+        ] {
+            assert!(
+                file_name(unsafe_name, &[]).starts_with("sha256-"),
+                "{unsafe_name:?}"
+            );
+        }
+        for safe in [
+            "console",
+            "com",
+            "com0",
+            "com10",
+            "lpt",
+            "auxiliary.X",
+            "orders.con",
+            "sha256",
+            "my.sha256-x",
+        ] {
+            assert_eq!(file_name(safe, &[]), safe);
+        }
         // Distinct names stay distinct.
         assert_ne!(file_name("a/b", &[]), file_name("a\\b", &[]));
         // Two names one case-insensitive file system cannot tell apart are both hashed.
@@ -651,6 +764,10 @@ mod tests {
         assert!(file_name("orders.X", &clash).starts_with("sha256-"));
         assert!(file_name("Orders.x", &clash).starts_with("sha256-"));
         assert_eq!(file_name("other", &clash), "other");
+        // A clash with a reserved name in another case is hashed whatever the clash list says.
+        let clash = clashes(["events", "Events"].into_iter());
+        assert!(file_name("events", &clash).starts_with("sha256-"));
+        assert!(file_name("Events", &clash).starts_with("sha256-"));
 
         // Planned and written: every file stays under --out, and the index names it.
         let list = ListCatalogResponse {
@@ -794,6 +911,51 @@ mod tests {
             events: vec![],
         };
         assert!(plan(&bad, &[], false).unwrap_err().contains("x.Bad"));
+    }
+
+    #[test]
+    fn a_failed_export_leaves_nothing() {
+        let root = temp("atomic");
+        std::fs::create_dir_all(&root).unwrap();
+        let list = ListCatalogResponse {
+            entries: vec![command("orders.PlaceOrder", 1, 1)],
+            events: vec![],
+        };
+        let planned = plan(&list, &[], false).unwrap();
+
+        // Into a new directory below a missing parent, and into an existing empty one.
+        let fresh = root.join("a/b/out");
+        write(&fresh, &planned).unwrap();
+        assert!(fresh.join("index.json").is_file());
+        let empty = root.join("empty");
+        std::fs::create_dir(&empty).unwrap();
+        write(&empty, &planned).unwrap();
+        assert!(
+            empty
+                .join("orders.PlaceOrder/v1-r1.payload.schema.json")
+                .is_file()
+        );
+
+        // A plan whose file cannot be written (its path is a directory the plan also writes
+        // into) fails: no output, no temporary directory, no parent created for them.
+        let mut broken = planned.clone();
+        broken
+            .files
+            .push((PathBuf::from("orders.PlaceOrder"), b"{}".to_vec()));
+        let failed = root.join("missing/parent/out");
+        assert!(write(&failed, &broken).is_err());
+        assert!(!root.join("missing").exists());
+        let failed = root.join("out2");
+        assert!(write(&failed, &broken).is_err());
+        let left: Vec<_> = std::fs::read_dir(&root)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(!left.iter().any(|n| n.starts_with("out2")), "{left:?}");
+
+        // A non-empty --out is refused before anything is written.
+        assert!(check_out(&fresh).is_err());
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]
