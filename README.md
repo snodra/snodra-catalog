@@ -38,7 +38,7 @@ same history, so a pod that registers on any hub is checked the same way.
 - **A CI check.** `snodra-catalog check` asks the catalogue whether a schema file would break its
   readers before anything is deployed.
 
-> The hubs call the add-on from Snodra Server 0.12.0. With an earlier hub, the add-on registers
+> The hubs call the add-on from Snodra Server 0.12.0; the Accept action of the dashboard needs 0.14.0. With an earlier hub, the add-on registers
 > and answers `Check`, but no hub records registrations. The dashboard's history, audit and
 > policy and lifecycle actions need Snodra Server 0.13.0.
 
@@ -339,7 +339,7 @@ image, named in full by `SNODRA_SERVER_IMAGE` (CI pins it in `.github/workflows/
 repository variable `SNODRA_SERVER_VERSION` overrides the pin). Docker must be running.
 
 ```sh
-SNODRA_SERVER_IMAGE=snodra/snodra-server:0.13.1 cargo test -- --test-threads=1
+SNODRA_SERVER_IMAGE=snodra/snodra-server:0.14.0 cargo test -- --test-threads=1
 cargo clippy --all-targets -- -D warnings
 cargo fmt --check
 ```
